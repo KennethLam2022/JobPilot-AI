@@ -1,0 +1,56 @@
+# Local runtime data and credentials
+data/*
+!data/.gitkeep
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.cache
+*.pem
+*.key
+
+# Build output
+dist/
+build/
+.next/
+coverage/
+node_modules/
+__pycache__/
+*.pyc
+
+# Local exports and temporary files
+exports/
+tmp/
+.qa/
+/测试简历/
+/parse-result*.json
+/tests/fixtures/*
+!/tests/fixtures/.gitkeep
+docs/
+!docs/
+!docs/FIRST-USE-AND-PORTAL-TEST.md
+*.docx
+*.pdf
+*.png
+*.jpg
+*.jpeg
+
+# Private local source material and diagnostics
+*.resume.txt
+*-resume-extract.json
+
+# Internal planning, audit, and acceptance records stay local.
+docs/DEVELOPMENT-TRACKER-*.md
+docs/FUNCTION-BASELINE-AUDIT-*.md
+docs/JOBPILOT-AI-FUNCTION-CATALOG-AND-UAT-*.md
+docs/JOBPILOT-AI-UAT-MASTER-*.md
+docs/PORTAL-ADAPTER-SPEC.md
+docs/PROFILE-IMPORT-LOGIC.md
+docs/UI-REFINEMENT-BACKLOG.md
+docs/*AUDIT*.md
+docs/SOURCE-AND-LICENSE-AUDIT-*.md
+AGENTS.md
+CLAUDE.md
