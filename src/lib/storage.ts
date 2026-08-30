@@ -1,5 +1,5 @@
-import { CandidateFactField, CandidateProfile, createUserFieldEvidence, InterviewPackage, JobWorkspace, MaterialPackage, MockInterviewSession, recoverStaleTaskRuns, TaskRun, emptyProfile } from "./domain";
-import { modelProviders, SessionModelConfig } from "./ai-session";
+import { CandidateFactField, CandidateProfile, convertLegacyMatchScore, createUserFieldEvidence, InterviewPackage, JobWorkspace, MaterialPackage, MockInterviewSession, recoverStaleTaskRuns, TaskRun, emptyProfile } from "./domain";
+import { isLoopbackModelUrl, modelProviders, SessionModelConfig } from "./ai-session";
 import { normalizeResumeLanguages } from "./resume-structure";
 
 const databaseName = "zhihang-ai";
@@ -16,8 +16,9 @@ const modelCryptoKey = "model-config.crypto-key.v1";
 const upgradeRecoveryKey = "workspace-upgrade-recovery.v1";
 const upgradeLogKey = "workspace-upgrade-log.v1";
 const taskRunsKey = "task-runs.v1";
+const portalSearchStateKey = "portal-search-states.v1";
 const workspaceSchemaKey = "workspace-schema.version";
-const currentWorkspaceSchema = 3;
+const currentWorkspaceSchema = 4;
 const pendingMockConfig = new Map<string, Pick<MockInterviewSession, "scenario" | "practiceGoal">>();
 
 const legacyKeys = {
@@ -60,6 +61,16 @@ export type AssistantConversationMessage = {
   title?: string;
   suggestions?: string[];
   profileUpdate?: { field: CandidateFactField; value: string; label: string };
+};
+
+export type PortalSearchSession = {
+  portal: "liepin" | "boss" | "51job" | "zhilian" | "linkedin";
+  query: string;
+  filters: Record<string, string>;
+  results: unknown[];
+  message: string;
+  completedAt: string;
+  verifiedAt?: string;
 };
 
 type EncryptedModelConfig = {
@@ -184,7 +195,11 @@ export async function loadPersistedModelConfig(): Promise<SessionModelConfig | n
     const key = await getOrCreateModelCryptoKey();
     const plaintext = await window.crypto.subtle.decrypt({ name: "AES-GCM", iv: base64ToBytes(encrypted.iv) }, key, base64ToBytes(encrypted.apiKeyCiphertext));
     const apiKey = new TextDecoder().decode(plaintext).trim();
-    return apiKey ? { enabled: encrypted.enabled, provider: encrypted.provider as SessionModelConfig["provider"], baseUrl: encrypted.baseUrl, model: encrypted.model, apiKey } : null;
+    if (!apiKey) return null;
+    const provider = encrypted.provider === "custom" && isLoopbackModelUrl(encrypted.baseUrl)
+      ? "local"
+      : encrypted.provider as SessionModelConfig["provider"];
+    return { enabled: encrypted.enabled, provider, baseUrl: encrypted.baseUrl, model: encrypted.model, apiKey };
   } catch {
     return null;
   }
@@ -265,9 +280,16 @@ function normalizeProfile(value: unknown): CandidateProfile {
   };
 }
 
-function normalizeJobs(value: unknown): JobWorkspace[] {
+function normalizeJobs(value: unknown, options: { convertLegacyScores?: boolean } = {}): JobWorkspace[] {
   if (!Array.isArray(value)) return [];
-  return value.filter((job): job is JobWorkspace => Boolean(job && typeof job === "object" && typeof (job as JobWorkspace).id === "string" && typeof (job as JobWorkspace).title === "string")).map((job) => ({ ...job, upskillPlan: Array.isArray(job.upskillPlan) ? job.upskillPlan : [], activityLog: Array.isArray(job.activityLog) ? job.activityLog : [], verificationHistory: Array.isArray(job.verificationHistory) ? job.verificationHistory : [], sourceVersions: (Array.isArray(job.sourceVersions) && job.sourceVersions.length ? job.sourceVersions : [{ id: `source_legacy_${job.id}`, capturedAt: job.capturedAt, title: job.title, company: job.company, location: job.location, salary: job.salary, workMode: job.workMode, description: job.description, sourceUrl: job.sourceUrl, fieldEvidence: [] }]).map((version) => { const normalized = { ...version, location: version.location ?? job.location, salary: version.salary ?? job.salary, workMode: version.workMode ?? job.workMode }; return { ...normalized, fieldEvidence: Array.isArray(version.fieldEvidence) ? version.fieldEvidence : createUserFieldEvidence(normalized) }; }), analysisHistory: Array.isArray(job.analysisHistory) ? job.analysisHistory : [], matchCorrections: Array.isArray(job.matchCorrections) ? job.matchCorrections : [], interviewFeedback: Array.isArray(job.interviewFeedback) ? job.interviewFeedback : [], applicationEvents: Array.isArray(job.applicationEvents) ? job.applicationEvents : [], hrMessages: Array.isArray(job.hrMessages) ? job.hrMessages : [], tags: Array.isArray(job.tags) ? job.tags.filter((tag): tag is string => typeof tag === "string").map((tag) => tag.trim()).filter(Boolean).slice(0, 8) : [], capturedReason: typeof job.capturedReason === "string" && job.capturedReason.trim() ? job.capturedReason.trim().slice(0, 240) : `${job.source || "手工 JD"} 导入`, applicationStatus: job.applicationStatus ?? "not_applied" }));
+  return value.filter((job): job is JobWorkspace => Boolean(job && typeof job === "object" && typeof (job as JobWorkspace).id === "string" && typeof (job as JobWorkspace).title === "string")).map((job) => {
+    const currentScore = typeof job.score === "number" ? job.score : undefined;
+    const analysisHistory = Array.isArray(job.analysisHistory) ? job.analysisHistory.map((item) => options.convertLegacyScores && typeof item?.score === "number" ? { ...item, score: convertLegacyMatchScore(item.score) } : item) : [];
+    const archivedAt = typeof job.archivedAt === "string" ? job.archivedAt : job.lifecycle === "not_interested" ? job.updatedAt ?? job.capturedAt : undefined;
+    const archiveReason = typeof job.archiveReason === "string" ? job.archiveReason : job.lifecycle === "not_interested" ? "不再考虑" : undefined;
+    const archiveKind = job.archiveKind === "candidate" || job.archiveKind === "process_completed" ? job.archiveKind : archivedAt ? (job.applicationStatus ?? "not_applied") === "not_applied" ? "candidate" : "process_completed" : undefined;
+    return { ...job, score: options.convertLegacyScores && currentScore !== undefined ? convertLegacyMatchScore(currentScore) : currentScore, archivedAt, archiveKind, archiveReason, upskillPlan: Array.isArray(job.upskillPlan) ? job.upskillPlan : [], activityLog: Array.isArray(job.activityLog) ? job.activityLog : [], verificationHistory: Array.isArray(job.verificationHistory) ? job.verificationHistory : [], sourceVersions: (Array.isArray(job.sourceVersions) && job.sourceVersions.length ? job.sourceVersions : [{ id: `source_legacy_${job.id}`, capturedAt: job.capturedAt, title: job.title, company: job.company, location: job.location, salary: job.salary, workMode: job.workMode, description: job.description, sourceUrl: job.sourceUrl, fieldEvidence: [] }]).map((version) => { const normalized = { ...version, location: version.location ?? job.location, salary: version.salary ?? job.salary, workMode: version.workMode ?? job.workMode }; return { ...normalized, fieldEvidence: Array.isArray(version.fieldEvidence) ? version.fieldEvidence : createUserFieldEvidence(normalized) }; }), analysisHistory, matchCorrections: Array.isArray(job.matchCorrections) ? job.matchCorrections : [], interviewFeedback: Array.isArray(job.interviewFeedback) ? job.interviewFeedback : [], applicationEvents: Array.isArray(job.applicationEvents) ? job.applicationEvents : [], hrMessages: Array.isArray(job.hrMessages) ? job.hrMessages : [], tags: Array.isArray(job.tags) ? job.tags.filter((tag): tag is string => typeof tag === "string").map((tag) => tag.trim()).filter(Boolean).slice(0, 8) : [], capturedReason: typeof job.capturedReason === "string" && job.capturedReason.trim() ? job.capturedReason.trim().slice(0, 240) : `${job.source || "手工 JD"} 导入`, applicationStatus: job.applicationStatus ?? "not_applied" };
+  });
 }
 
 function normalizeArray<T>(value: unknown): T[] {
@@ -288,7 +310,7 @@ export async function loadWorkspaceData(): Promise<LocalWorkspaceData> {
     readValue(mockInterviewsKey, []),
     readValue(materialsKey, []),
   ]);
-  const data = { profile: normalizeProfile(profile), jobs: normalizeJobs(jobs), interviews: normalizeInterviews(interviews), mockSessions: normalizeArray<MockInterviewSession>(mockSessions), materials: normalizeArray<MaterialPackage>(materials) };
+  const data = { profile: normalizeProfile(profile), jobs: normalizeJobs(jobs, { convertLegacyScores: storedSchema < 4 }), interviews: normalizeInterviews(interviews), mockSessions: normalizeArray<MockInterviewSession>(mockSessions), materials: normalizeArray<MaterialPackage>(materials) };
   if (storedSchema < currentWorkspaceSchema) {
     const recovery = createBackup(data);
     const startedAt = new Date().toISOString();
@@ -323,6 +345,23 @@ export async function loadTaskRuns(): Promise<TaskRun[]> {
   return recovered;
 }
 export async function saveTaskRuns(tasks: TaskRun[]) { await writeValues({ [taskRunsKey]: tasks.slice(0, 100) }); }
+export async function loadPortalSearchSession(portal: PortalSearchSession["portal"]): Promise<PortalSearchSession | null> {
+  const states = await readValue<unknown>(portalSearchStateKey, {});
+  if (!states || typeof states !== "object" || Array.isArray(states)) return null;
+  const value = (states as Record<string, unknown>)[portal];
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const session = value as Partial<PortalSearchSession>;
+  if (session.portal !== portal || typeof session.query !== "string" || !Array.isArray(session.results) || typeof session.message !== "string" || typeof session.completedAt !== "string") return null;
+  const filters = session.filters && typeof session.filters === "object" && !Array.isArray(session.filters)
+    ? Object.fromEntries(Object.entries(session.filters).filter(([, item]) => typeof item === "string").map(([key, item]) => [key, item as string]))
+    : {};
+  return { portal, query: session.query.slice(0, 160), filters, results: session.results.slice(0, 20), message: session.message.slice(0, 600), completedAt: session.completedAt, verifiedAt: typeof session.verifiedAt === "string" ? session.verifiedAt : undefined };
+}
+export async function savePortalSearchSession(session: PortalSearchSession): Promise<void> {
+  const states = await readValue<unknown>(portalSearchStateKey, {});
+  const current = states && typeof states === "object" && !Array.isArray(states) ? states as Record<string, unknown> : {};
+  await writeValues({ [portalSearchStateKey]: { ...current, [session.portal]: { ...session, query: session.query.trim().slice(0, 160), filters: Object.fromEntries(Object.entries(session.filters).filter(([, value]) => typeof value === "string").map(([key, value]) => [key, value.slice(0, 160)])), results: session.results.slice(0, 20), message: session.message.slice(0, 600) } } });
+}
 export async function loadAssistantConversation(): Promise<AssistantConversationMessage[]> {
   const value = await readValue<unknown>(assistantConversationKey, []);
   if (!Array.isArray(value)) return [];
@@ -343,7 +382,7 @@ export function parseBackup(value: unknown): LocalBackup | null {
 }
 
 export async function restoreBackup(backup: LocalBackup): Promise<LocalWorkspaceData> {
-  const data = { profile: normalizeProfile(backup.profile), jobs: normalizeJobs(backup.jobs), interviews: normalizeInterviews(backup.interviews), mockSessions: normalizeArray<MockInterviewSession>(backup.mockSessions), materials: normalizeArray<MaterialPackage>(backup.materials) };
+  const data = { profile: normalizeProfile(backup.profile), jobs: normalizeJobs(backup.jobs, { convertLegacyScores: (backup.workspaceSchema ?? 1) < 4 }), interviews: normalizeInterviews(backup.interviews), mockSessions: normalizeArray<MockInterviewSession>(backup.mockSessions), materials: normalizeArray<MaterialPackage>(backup.materials) };
   await writeValues({ [profileKey]: data.profile, [jobsKey]: data.jobs, [interviewsKey]: data.interviews, [mockInterviewsKey]: data.mockSessions, [materialsKey]: data.materials, [migrationKey]: true, [workspaceSchemaKey]: currentWorkspaceSchema });
   return data;
 }
@@ -372,7 +411,7 @@ export async function clearWorkspaceData(): Promise<void> {
   try {
     const transaction = database.transaction(storeName, "readwrite");
     const store = transaction.objectStore(storeName);
-    [profileKey, jobsKey, interviewsKey, mockInterviewsKey, materialsKey, assistantConversationKey, upgradeRecoveryKey, upgradeLogKey].forEach((key) => store.delete(key));
+    [profileKey, jobsKey, interviewsKey, mockInterviewsKey, materialsKey, assistantConversationKey, portalSearchStateKey, upgradeRecoveryKey, upgradeLogKey].forEach((key) => store.delete(key));
     await transactionDone(transaction);
   } finally {
     database.close();
@@ -382,7 +421,7 @@ export async function clearWorkspaceData(): Promise<void> {
 export type ClearScope = "profile" | "jobs" | "interviews" | "all";
 
 export async function clearWorkspaceScope(scope: ClearScope): Promise<void> {
-  const keys = scope === "profile" ? [profileKey] : scope === "jobs" ? [jobsKey] : scope === "interviews" ? [interviewsKey, mockInterviewsKey, materialsKey] : [profileKey, jobsKey, interviewsKey, mockInterviewsKey, materialsKey, assistantConversationKey];
+  const keys = scope === "profile" ? [profileKey] : scope === "jobs" ? [jobsKey] : scope === "interviews" ? [interviewsKey, mockInterviewsKey, materialsKey] : [profileKey, jobsKey, interviewsKey, mockInterviewsKey, materialsKey, assistantConversationKey, portalSearchStateKey];
   const database = await openDatabase();
   if (!database) throw new Error("当前浏览器不支持 IndexedDB，无法清理本地数据。");
   try {

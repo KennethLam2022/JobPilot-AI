@@ -1,4 +1,4 @@
-import { AnalysisRevisionReason, CandidateProfile, effectiveAvailability, JobAnalysisSnapshot, JobScoreDimensions, JobStructuredAnalysis, JobWorkspace } from "./domain";
+import { AnalysisRevisionReason, CandidateProfile, CompanyIntegrityReport, effectiveAvailability, JobAnalysisSnapshot, JobScoreDimensions, JobStructuredAnalysis, JobWorkspace, matchScoreMax } from "./domain";
 import { confirmedAvailability, confirmedProfileText } from "./profile-context";
 
 export type JobAnalysis = {
@@ -8,6 +8,7 @@ export type JobAnalysis = {
   redFlags: string[];
   jdAnalysis: JobStructuredAnalysis;
   dimensions: JobScoreDimensions;
+  companyIntegrity?: CompanyIntegrityReport;
 };
 
 function uniqueParts(value: string, limit = 6) {
@@ -200,7 +201,7 @@ export function analyzeJob(job: JobWorkspace, profile: CandidateProfile): JobAna
   };
 
   return {
-    score: hardDealBreaker ? 0 : Math.max(0, Math.min(isAiProductRole && (!hasFormalProductWork || !hasProductionAiEvidence) ? 45 : 95, score)),
+    score: hardDealBreaker ? 0 : Math.max(0, Math.min(isAiProductRole && (!hasFormalProductWork || !hasProductionAiEvidence) ? 45 : matchScoreMax, score)),
     evidence: evidence.length ? evidence : ["当前画像信息有限，建议补充后重新评分"],
     gaps: [...new Set(gaps)],
     redFlags: [...new Set(redFlags)],

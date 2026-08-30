@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { CandidateProfile, createTaskRun, OnboardingProfilePatch, ProfileSourceDocument, transitionTaskRun } from "@/lib/domain";
-import { ProfileGapId, profileCompletionGapItems } from "@/lib/profile-context";
+import { ProfileGapId, profileCompletionGapItems, resolveOnboardingTarget } from "@/lib/profile-context";
 import { isSessionModelConfigured, SessionModelConfig } from "@/lib/ai-session";
 import { loadPersistedModelConfig, loadTaskRuns, saveTaskRuns } from "@/lib/storage";
 import { confirmedProfileContext } from "@/lib/profile-context";
@@ -24,8 +24,9 @@ function fallbackQuestion(gap: ProfileGapId) {
     identity: "我们先从基础信息开始：你希望我如何称呼你？如果你已填写称呼，请补充目标城市。",
     review_import: "我已生成待确认的资料草稿。请先逐条核对，确认后我再继续补齐求职信息。",
     target_roles: "你希望优先搜索哪些岗位？可以给我 3–8 个具体岗位名称或关键词。",
+    education: "请补充你希望用于求职的最高或最相关学历：学校、学历、专业和毕业时间（如方便）。",
     experience: "请补充一段最能代表你能力的工作或项目经历：背景、你的职责、关键行动和结果。",
-    skills: "你最希望在求职中重点展示哪些核心技能或相邻能力？",
+    skills: "请概括你最希望在求职中重点展示的 3–5 项核心能力，并尽量附上对应的实践场景。",
     transition_motivation: "你为什么选择当前求职方向或转型方向？",
     departure_reason: "如何真实、简洁地说明你目前求职或离开上一份工作的原因？",
     salary: "你的薪资期望或可接受区间是什么？",
@@ -38,8 +39,11 @@ function fallbackQuestion(gap: ProfileGapId) {
 
 export function ColdStartGuide({ profile, onChange, onSave, onImportFiles, onPasteProfile, onReviewProfile, onOpenModelSettings, importResultMessage }: Props) {
   const gapItems = profileCompletionGapItems(profile);
-  const gaps = gapItems.map((item) => item.label);
-  const [selectedId, setSelectedId] = useState<ProfileGapId | "">(profile.onboarding.currentTarget as ProfileGapId || gapItems[0]?.id || "identity");
+  const allIncompleteGapItems = profileCompletionGapItems(profile, { includeSkipped: true });
+  const deferredGapItems = allIncompleteGapItems.filter((item) => profile.onboarding.skippedTargets.includes(item.id));
+  const gaps = allIncompleteGapItems.map((item) => item.label);
+  const [selectedId, setSelectedId] = useState<ProfileGapId | "">(resolveOnboardingTarget(profile, profile.onboarding.currentTarget) ?? "");
+  const [showDeferred, setShowDeferred] = useState(false);
   const [value, setValue] = useState("");
   const [pastedText, setPastedText] = useState("");
   const [entryMode, setEntryMode] = useState<"" | "resume" | "manual">(profile.resumeImportedAt ? "resume" : "");
@@ -51,8 +55,10 @@ export function ColdStartGuide({ profile, onChange, onSave, onImportFiles, onPas
   const [importing, setImporting] = useState(false);
   const [importStartedAt, setImportStartedAt] = useState(0);
   const fileRef = useRef<HTMLInputElement>(null);
-  const selectedGap = gapItems.find((item) => item.id === selectedId) ?? gapItems[0];
-  const currentGapId = selectedGap?.id ?? "identity";
+  const currentGapId = resolveOnboardingTarget(profile, selectedId || profile.onboarding.currentTarget, { includeSkipped: showDeferred });
+  const selectedGap = currentGapId ? allIncompleteGapItems.find((item) => item.id === currentGapId) : undefined;
+  const deferredOnly = !currentGapId && deferredGapItems.length > 0;
+  const onboardingComplete = !currentGapId && !deferredGapItems.length;
   const modelReady = Boolean(modelConfig && isSessionModelConfigured(modelConfig));
   const reviewImport = currentGapId === "review_import";
   const pendingPatch = profile.onboarding.pendingPatch;
@@ -68,17 +74,25 @@ export function ColdStartGuide({ profile, onChange, onSave, onImportFiles, onPas
   }, [importResultMessage]);
 
   useEffect(() => {
-    if (!gapItems.some((item) => item.id === selectedId)) setSelectedId(gapItems[0]?.id ?? "identity");
-  }, [gapItems, selectedId]);
-
-  useEffect(() => {
-    const hasReviewImport = gapItems.some((item) => item.id === "review_import");
-    if (hasReviewImport && selectedId !== "review_import") {
-      setSelectedId("review_import");
+    if (showDeferred && gapItems.length) setShowDeferred(false);
+    const target = resolveOnboardingTarget(profile, selectedId || profile.onboarding.currentTarget, { includeSkipped: showDeferred });
+    if (!target) {
+      if (selectedId) setSelectedId("");
+      if (question || rationale) {
+        setQuestion("");
+        setRationale("");
+      }
+      if (!deferredGapItems.length && (!profile.onboarding.completedAt || profile.onboarding.currentTarget || profile.onboarding.lastQuestion || profile.onboarding.lastRationale)) {
+        onSave({ ...profile, onboarding: { ...profile.onboarding, currentTarget: undefined, lastQuestion: "", lastRationale: "", completedAt: profile.onboarding.completedAt ?? new Date().toISOString() } });
+      }
+      return;
+    }
+    if (target !== selectedId) {
+      setSelectedId(target);
       setQuestion("");
       setRationale("");
     }
-  }, [gapItems, selectedId]);
+  }, [profile, gapItems.length, selectedId, question, rationale, showDeferred, deferredGapItems.length, onSave]);
 
   useEffect(() => {
     if (profile.resumeImportedAt) setEntryMode("resume");
@@ -95,6 +109,7 @@ export function ColdStartGuide({ profile, onChange, onSave, onImportFiles, onPas
   }, [importing, importStartedAt, profile]);
 
   async function askNext(targetId = currentGapId, profileSnapshot = profile) {
+    if (!targetId || !profileCompletionGapItems(profileSnapshot, { includeSkipped: showDeferred }).some((item) => item.id === targetId)) return;
     if (targetId === "review_import") {
       setQuestion(fallbackQuestion(targetId));
       setRationale("解析结果仍是草稿；只有在资料页确认后，才会成为可信画像。");
@@ -122,14 +137,17 @@ export function ColdStartGuide({ profile, onChange, onSave, onImportFiles, onPas
           gaps,
         }),
       });
-      const result = await response.json() as { question?: string; rationale?: string; complete?: boolean };
+      const result = await response.json() as { question?: string; rationale?: string; complete?: boolean; error?: string; code?: string };
       if (response.ok && result.question) {
         setQuestion(result.question);
         setRationale(result.rationale ?? "");
         onSave({ ...profileSnapshot, onboarding: { ...profileSnapshot.onboarding, pendingPatch: undefined, currentTarget: targetId, lastQuestion: result.question, lastRationale: result.rationale ?? "", completedAt: result.complete ? new Date().toISOString() : profileSnapshot.onboarding.completedAt } });
       } else {
         setQuestion(fallbackQuestion(targetId));
-        setRationale("引导模型暂时不可用，已切换到本地引导问题。");
+        setRationale(result.code === "upstream_rate_limited"
+          ? "模型服务当前请求过于频繁，已切换到本地引导问题。请稍等片刻后再试；你已填写的资料不会丢失。"
+          : "引导模型暂时不可用，已切换到本地引导问题。你已填写的资料不会丢失，可稍后重试。"
+        );
       }
       await saveTaskRuns([transitionTaskRun(task, response.ok ? "succeeded" : "failed", response.ok ? undefined : `HTTP ${response.status}`), ...previous.filter((item) => item.id !== task.id)]).catch(() => undefined);
     } catch (error) {
@@ -142,18 +160,29 @@ export function ColdStartGuide({ profile, onChange, onSave, onImportFiles, onPas
   }
 
   function selectGap(id: ProfileGapId) {
+    setShowDeferred(profile.onboarding.skippedTargets.includes(id));
     setSelectedId(id);
     setValue("");
     setQuestion("");
     setRationale("");
     onSave({ ...profile, onboarding: { ...profile.onboarding, currentTarget: id, lastQuestion: "", lastRationale: "" } });
-    void askNext(id);
+    setQuestion(fallbackQuestion(id));
   }
 
   function startManual() {
     setEntryMode("manual");
     setImportMessage("");
-    selectGap(gapItems[0]?.id ?? "identity");
+    const target = resolveOnboardingTarget(profile, profile.onboarding.currentTarget);
+    if (target) {
+      selectGap(target);
+      return;
+    }
+    const deferredTarget = resolveOnboardingTarget(profile, profile.onboarding.currentTarget, { includeSkipped: true });
+    if (deferredTarget) {
+      setShowDeferred(true);
+      setSelectedId(deferredTarget);
+      setQuestion(fallbackQuestion(deferredTarget));
+    }
   }
 
   function importFiles(files: FileList | null) {
@@ -188,12 +217,17 @@ export function ColdStartGuide({ profile, onChange, onSave, onImportFiles, onPas
       const response = await fetch("/api/ai/onboarding", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...modelConfig, operation: "extract", mode: entryMode || "manual", currentTarget: currentGapId, profile: confirmedProfileContext(profile), gaps, answer: value.trim() }),
+        body: JSON.stringify({ ...modelConfig, operation: "extract", mode: entryMode || "manual", currentTarget: currentGapId, answer: value.trim() }),
       });
-      const result = await response.json() as { patch?: OnboardingProfilePatch; rationale?: string; error?: string };
+      const result = await response.json() as { patch?: OnboardingProfilePatch; rationale?: string; error?: string; code?: string };
       const patch = result.patch ?? {};
       if (!response.ok || !hasOnboardingPatch(patch)) {
-        setRationale(result.error || "引导员没有从这段回答中识别到可确认的资料。请补充更具体的事实，例如岗位、城市、职责或时间。 ");
+        setRationale(result.code === "upstream_rate_limited"
+          ? "模型服务当前请求过于频繁，暂未分析这段回答。你的内容仍保留在输入框中，请稍等片刻后重试。"
+          : !response.ok
+            ? "引导员暂时无法分析这段回答；不会写入任何画像字段。请检查模型配置或稍后重试。"
+            : "引导员没有从这段回答中识别到可确认的资料。请补充更具体的事实，例如岗位、城市、职责或时间。"
+        );
         await saveTaskRuns([transitionTaskRun(task, "failed", response.ok ? "empty_patch" : `HTTP ${response.status}`), ...previous.filter((item) => item.id !== task.id)]).catch(() => undefined);
         return;
       }
@@ -213,13 +247,16 @@ export function ColdStartGuide({ profile, onChange, onSave, onImportFiles, onPas
   function confirmPatch() {
     if (!pendingPatch) return;
     const next = applyOnboardingPatch(profile, pendingPatch);
-    next.onboarding = { ...next.onboarding, currentTarget: currentGapId, pendingPatch: undefined, lastQuestion: "", lastRationale: "" };
+    const nextGap = resolveOnboardingTarget(next, currentGapId);
+    next.onboarding = { ...next.onboarding, currentTarget: nextGap, pendingPatch: undefined, lastQuestion: "", lastRationale: "", completedAt: nextGap ? next.onboarding.completedAt : new Date().toISOString() };
     onChange(next);
     onSave(next);
     setValue("");
-    const nextGap = profileCompletionGapItems(next)[0]?.id ?? "identity";
-    setSelectedId(nextGap);
-    void askNext(nextGap, next);
+    setSelectedId(nextGap ?? "");
+    setShowDeferred(false);
+    setQuestion("");
+    setRationale("");
+    if (nextGap) setQuestion(fallbackQuestion(nextGap));
   }
 
   function revisePatch() {
@@ -230,23 +267,30 @@ export function ColdStartGuide({ profile, onChange, onSave, onImportFiles, onPas
   }
 
   function skipCurrentGap() {
-    const next = { ...profile, onboarding: { ...profile.onboarding, currentTarget: currentGapId, lastQuestion: "", lastRationale: "", skippedTargets: [...new Set([...profile.onboarding.skippedTargets, currentGapId])] } };
+    if (!currentGapId) return;
+    const next: CandidateProfile = { ...profile, onboarding: { ...profile.onboarding, currentTarget: currentGapId, lastQuestion: "", lastRationale: "", skippedTargets: [...new Set([...profile.onboarding.skippedTargets, currentGapId])] } };
+    const nextGap = resolveOnboardingTarget(next, currentGapId);
+    next.onboarding = { ...next.onboarding, currentTarget: nextGap, completedAt: nextGap ? next.onboarding.completedAt : new Date().toISOString() };
     onChange(next);
     onSave(next);
     setQuestion("");
+    setRationale("");
     setValue("");
-    setSelectedId(profileCompletionGapItems(next)[0]?.id ?? "identity");
+    setShowDeferred(false);
+    setSelectedId(nextGap ?? "");
   }
 
-  const visibleQuestion = question || fallbackQuestion(currentGapId);
+  const visibleQuestion = onboardingComplete
+    ? "建档已完成。你的已确认资料已可用于职位搜索、匹配分析和面试准备。"
+    : currentGapId ? question || fallbackQuestion(currentGapId) : "";
 
   return <section className="card onboarding-guide">
     <div className="card-head onboarding-guide-head">
       <div><h2>工作台建档引导员</h2><span>先建立可信画像，再进入职位搜索。未确认资料不会用于评分、材料或面试回答。</span></div>
-      <span>{gaps.length ? `还需完成 ${gaps.length} 项` : "建档已完成"}</span>
+      <span>{gapItems.length ? `还需完成 ${gapItems.length} 项` : deferredGapItems.length ? `暂缓 ${deferredGapItems.length} 项` : "建档已完成"}</span>
     </div>
 
-    {!entryMode && <>
+    {!entryMode && !onboardingComplete && <>
       <div className="callout"><strong>{modelReady ? "LLM 已配置，可以开始整理简历" : "第一步：先配置 LLM（推荐）"}</strong><p>{modelReady ? "上传简历后，我们会使用 LLM 帮你整理学历、工作经历、语言、技能和项目成果；你确认后才会使用这些信息。" : "配置 LLM 后，上传简历时可以更准确地识别学历、工作经历、语言、技能和项目成果。"}</p><div className="form-actions"><button type="button" className="secondary" onClick={onOpenModelSettings}>{modelReady ? "检查或修改 LLM 配置" : "配置 LLM"}</button></div></div>
       <div className="onboarding-entry">
       <div><strong>{modelReady ? "现在上传简历，或从零填写资料。" : "配置完成后，上传简历或从零填写资料。"}</strong><p>上传后先生成草稿；没有简历时，引导员会逐问逐答完成建档。</p></div>
@@ -257,9 +301,15 @@ export function ColdStartGuide({ profile, onChange, onSave, onImportFiles, onPas
       </div>
     </>}
 
-    {entryMode && <>
+    {deferredOnly ? <div className="onboarding-review-action onboarding-deferred">
+      <p>已完成当前可提供的资料；仍有 {deferredGapItems.length} 项暂缓信息，会影响画像完整度。你可以继续由引导员逐项补充，或先到个人画像中手动填写。</p>
+      <div className="form-actions"><button type="button" className="primary" onClick={() => { const target = resolveOnboardingTarget(profile, profile.onboarding.currentTarget, { includeSkipped: true }); if (target) { setShowDeferred(true); setSelectedId(target); setQuestion(""); setRationale(""); } }}>继续补充暂缓资料</button><button type="button" className="secondary" onClick={onReviewProfile}>查看或完善个人画像</button></div>
+    </div> : onboardingComplete ? <div className="onboarding-review-action onboarding-complete">
+      <p>当前没有待补充项。你可以随时在个人画像中修改资料；修改后，引导员会只提示新的缺口，不会重新开始建档。</p>
+      <div className="form-actions"><button type="button" className="primary" onClick={onReviewProfile}>查看或完善个人画像</button></div>
+    </div> : entryMode && <>
       <div className="onboarding-toolbar">
-        <div><span className="onboarding-step">当前步骤</span><strong>{gapItems.findIndex((item) => item.id === currentGapId) + 1 || 1} / {Math.max(gapItems.length, 1)}</strong></div>
+        <div><span className="onboarding-step">当前步骤</span><strong>{gapItems.findIndex((item) => item.id === currentGapId) + 1} / {gapItems.length}</strong></div>
         <div className="onboarding-toolbar-actions">
           <label className="secondary file-button">重新上传简历<input ref={fileRef} type="file" accept=".txt,.md,.markdown,.pdf,.docx,image/*" disabled={importing} onChange={(event) => { void importFiles(event.target.files); event.currentTarget.value = ""; }} /></label>
         </div>
@@ -268,7 +318,7 @@ export function ColdStartGuide({ profile, onChange, onSave, onImportFiles, onPas
       <div className="guide-chat">
         <article className="guide-bubble assistant">
           <span>建档引导员</span>
-          <strong>{loading ? "正在根据你的资料规划下一步…" : visibleQuestion}</strong>
+          <strong>{loading ? "正在识别并整理你刚提交的信息…" : visibleQuestion}</strong>
           {rationale && <p>{rationale}</p>}
         </article>
       </div>

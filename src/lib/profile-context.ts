@@ -63,32 +63,40 @@ export function confirmedProfileText(profile: CandidateProfile) {
   return [confirmedScalar(profile, "targetRoles", profile.targetRoles), confirmedScalar(profile, "experience", profile.experience), confirmedScalar(profile, "strengths", profile.strengths), confirmedScalar(profile, "education", profile.education), confirmedScalar(profile, "constraints", profile.constraints), motivation, profile.preferences.targetIndustries.join(" "), profile.preferences.mustHaves.join(" "), profile.preferences.dealBreakers.join(" "), work.join("\n"), skills.join("\n"), evidence.join("\n"), education.join("\n"), certifications.join("\n"), languages.join("\n")].filter(Boolean).join("\n");
 }
 
-export type ProfileGapId = "identity" | "review_import" | "target_roles" | "experience" | "skills" | "transition_motivation" | "departure_reason" | "salary" | "availability" | "constraints" | "references";
+export type ProfileGapId = "identity" | "review_import" | "target_roles" | "education" | "experience" | "skills" | "transition_motivation" | "departure_reason" | "salary" | "availability" | "constraints" | "references";
 
 export type ProfileCompletionGap = {
   id: ProfileGapId;
   label: string;
 };
 
-export function profileCompletionGapItems(profile: CandidateProfile): ProfileCompletionGap[] {
+export function profileCompletionGapItems(profile: CandidateProfile, options: { includeSkipped?: boolean } = {}): ProfileCompletionGap[] {
   const gaps: ProfileCompletionGap[] = [];
-  const skipped = new Set(profile.onboarding?.skippedTargets ?? []);
+  const skipped = options.includeSkipped ? new Set<string>() : new Set(profile.onboarding?.skippedTargets ?? []);
   const add = (id: ProfileGapId, label: string, complete: boolean) => { if (!complete && !skipped.has(id)) gaps.push({ id, label }); };
   const hasPendingImport = profile.contactCandidates.some((item) => item.status === "needs_confirmation")
     || profile.facts.some((item) => item.status === "extracted" || item.status === "inferred")
     || [profile.educations, profile.workHistory, profile.skills, profile.certifications, profile.languages, profile.evidenceLibrary].flat().some((item) => item.status === "needs_confirmation");
   add("review_import", "确认简历与资料草稿", !hasPendingImport);
   add("identity", "身份与目标城市", Boolean(profile.name && profile.city));
-  add("target_roles", "目标岗位或搜索关键词", Boolean(profile.targetRoles || profile.searchConfig.roleKeywords.length));
-  add("experience", "工作或项目经历", Boolean(profile.experience || profile.workHistory.length || profile.evidenceLibrary.length));
-  add("skills", "核心技能与相邻能力", Boolean(profile.skills.length || profile.strengths));
+  add("target_roles", "目标岗位或搜索关键词", Boolean(profile.targetRoles));
+  add("education", "学历概述", Boolean(profile.education));
+  add("experience", "工作或项目经历", Boolean(profile.experience));
+  add("skills", "核心能力概述", Boolean(profile.strengths));
   add("transition_motivation", "求职或转型动机", Boolean(profile.behavioralProfile.transitionMotivation));
   add("departure_reason", "离职或求职原因", Boolean(profile.behavioralProfile.departureReason));
-  add("salary", "薪资期望", Boolean(profile.salary || profile.preferences.salaryRange));
+  add("salary", "薪资期望", Boolean(profile.salary));
   add("availability", "到岗时间", Boolean(confirmedAvailability(profile)));
-  add("constraints", "工作条件与红线", Boolean(profile.constraints || profile.preferences.dealBreakers.length));
+  add("constraints", "工作条件与红线", Boolean(profile.constraints));
   add("references", "推荐人信息", Boolean(profile.references.length));
   return gaps;
+}
+
+export function resolveOnboardingTarget(profile: CandidateProfile, currentTarget?: string, options: { includeSkipped?: boolean } = {}): ProfileGapId | undefined {
+  const gaps = profileCompletionGapItems(profile, options);
+  const importReview = gaps.find((item) => item.id === "review_import");
+  if (importReview) return importReview.id;
+  return gaps.find((item) => item.id === currentTarget)?.id ?? gaps[0]?.id;
 }
 
 export function profileCompletionGaps(profile: CandidateProfile) {

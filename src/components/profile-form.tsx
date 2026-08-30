@@ -65,6 +65,16 @@ export function ProfileForm({ profile, onFactStatus, onApplyFact, onRestoreRevis
     onStructuredChange(next);
     onQuickSave(next);
   }
+  function renderFieldContent(field: typeof fields[number]) {
+    return <>
+      <label htmlFor={field.key}>{field.label}</label>
+      {field.multiline
+        ? <textarea id={field.key} value={profile[field.key]} onChange={(event) => onChange(field.key, event.target.value)} placeholder={field.placeholder} />
+        : <input id={field.key} value={profile[field.key]} onChange={(event) => onChange(field.key, event.target.value)} placeholder={field.placeholder} />}
+      {profile.facts.filter((fact) => fact.field === field.key && (fact.status === "extracted" || fact.status === "inferred")).slice(0, 1).map((fact) => <div className="field-review" key={fact.id}><span>简历识别，待确认</span><p>{fact.value}</p><div className="fact-actions"><button type="button" className="secondary" onClick={() => onApplyFact(fact)}>采用识别结果</button><button type="button" className="text-button" onClick={() => onFactStatus(fact.id, "rejected")}>识别有误</button></div></div>)}
+      {field.help && <small>{field.help}</small>}
+    </>;
+  }
   return <>
     <header className="topbar">
       <div>
@@ -79,21 +89,16 @@ export function ProfileForm({ profile, onFactStatus, onApplyFact, onRestoreRevis
       {profile.sourceDocuments.length > 0 && <div className="settings-help">已导入 {profile.sourceDocuments.length} 份资料。需要补充或重新上传时，请返回工作台操作。</div>}
       {(pendingStructuredCount > 0 || profile.contactCandidates.length > 0) && <div className="form-actions"><span className="settings-help">已识别 {pendingStructuredCount} 条信息。请检查学历、工作经历、技能和证书，确认无误后再使用。{profile.contactCandidates.length ? ` 另有 ${profile.contactCandidates.length} 条联系方式需要确认。` : ""}</span>{workQualityIssues.length > 0 && <div className="callout">检测到 {workQualityIssues.length} 项工作经历异常：{workQualityIssues[0]}。请先逐条修正，批量确认已锁定。</div>}{pendingStructuredCount > 0 && <button className="secondary" type="button" disabled={workQualityIssues.length > 0} onClick={confirmAllReviewedItems}>确认并使用这些信息</button>}</div>}
       <div className="form-grid">
-        {fields.map((field) => <div className={`field ${field.full ? "full" : ""}`} key={field.key}>
-          <label htmlFor={field.key}>{field.label}</label>
-          {field.multiline
-            ? <textarea id={field.key} value={profile[field.key]} onChange={(event) => onChange(field.key, event.target.value)} placeholder={field.placeholder} />
-            : <input id={field.key} value={profile[field.key]} onChange={(event) => onChange(field.key, event.target.value)} placeholder={field.placeholder} />}
-          {profile.facts.filter((fact) => fact.field === field.key && (fact.status === "extracted" || fact.status === "inferred")).slice(0, 1).map((fact) => <div className="field-review" key={fact.id}><span>简历识别，待确认</span><p>{fact.value}</p><div className="fact-actions"><button type="button" className="secondary" onClick={() => onApplyFact(fact)}>采用识别结果</button><button type="button" className="text-button" onClick={() => onFactStatus(fact.id, "rejected")}>识别有误</button></div></div>)}
-          {field.help && <small>{field.help}</small>}
-        </div>)}
+        {fields.filter((field) => field.key === "name" || field.key === "city").map((field) => <div className="field" key={field.key}>{renderFieldContent(field)}</div>)}
+        <div className="profile-target-group full"><div className="field">{renderFieldContent(fields.find((field) => field.key === "targetRoles")!)}</div><div className="field">{renderFieldContent(fields.find((field) => field.key === "salary")!)}</div></div>
+        {fields.filter((field) => field.key !== "name" && field.key !== "city" && field.key !== "targetRoles" && field.key !== "salary").map((field) => <div className={`field ${field.full ? "full" : ""}`} key={field.key}>{renderFieldContent(field)}</div>)}
       </div>
       <div className="form-actions"><button type="button" className="secondary" onClick={onBack}>暂不保存</button><button type="submit" className="primary">保存画像</button></div>
     </form>
     <StructuredProfileEditor profile={profile} onChange={onStructuredChange} />
-    <StarLibrary profile={profile} onChange={onStructuredChange} />
     <ProjectEvidenceExtractor onSave={onSaveEvidence} />
     <EvidenceLibrary items={profile.evidenceLibrary} onSave={onSaveEvidence} onDelete={onDeleteEvidence} />
+    <StarLibrary profile={profile} onChange={onStructuredChange} />
     <section className="card form-card"><div className="card-head"><h2>画像版本</h2><span>保留最近 {profile.revisions.length} 个版本</span></div><p className="settings-help">恢复会新建一个版本，不会删除原有记录。基础资料、事实、项目证据和结构化画像会一并恢复。</p>{profile.revisions.length ? <ul className="activity-list">{profile.revisions.slice(0, 8).map((revision) => <li key={revision.id}><span>{new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(revision.createdAt))}</span><div><strong>{revisionLabels[revision.reason]}</strong> · {revision.snapshot.targetRoles || "未填写目标岗位"}<br /><button type="button" className="text-button" onClick={() => onRestoreRevision(revision)}>恢复此版本</button></div></li>)}</ul> : <div className="empty">首次保存画像后，会在这里保留可恢复版本。</div>}</section>
   </>;
 }

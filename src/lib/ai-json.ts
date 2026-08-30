@@ -1,6 +1,12 @@
 import { assertAllowedModelBaseUrl, ModelProviderId } from "@/lib/ai-session";
+import { assertSafeModelEndpoint } from "@/lib/model-endpoint-guard";
 
 export type JsonModelResult<T> = { value: T; repaired: boolean };
+
+export type ModelRequestError = {
+  code: string;
+  message: string;
+};
 
 type JsonModelInput<T> = {
   apiKey: string;
@@ -58,6 +64,41 @@ export function parseJsonText(value: string) {
   }
 }
 
+function upstreamErrorCode(status: number) {
+  if (status === 401 || status === 403) return "upstream_auth_failed";
+  if (status === 404) return "upstream_endpoint_or_model_not_found";
+  if (status === 408 || status === 504) return "upstream_timeout";
+  if (status === 429) return "upstream_rate_limited";
+  if (status >= 500) return "upstream_service_unavailable";
+  return `upstream_${status}`;
+}
+
+export function modelRequestError(error: unknown): ModelRequestError {
+  const code = error instanceof Error ? error.message : "model_request_failed";
+  if (code.startsWith("upstream_rate_limited")) {
+    return { code: "upstream_rate_limited", message: "模型服务当前请求过于频繁，请稍等片刻后重试，或在设置中更换模型。" };
+  }
+  if (code.startsWith("upstream_auth_failed")) {
+    return { code: "upstream_auth_failed", message: "模型服务未通过身份验证，请检查 API Key、账号权限和服务商配置。" };
+  }
+  if (code.startsWith("upstream_endpoint_or_model_not_found")) {
+    return { code: "upstream_endpoint_or_model_not_found", message: "未找到该模型或接口，请检查 Base URL、模型名和服务商协议。" };
+  }
+  if (code.startsWith("upstream_timeout")) {
+    return { code: "upstream_timeout", message: "模型响应超时，请稍后重试或改用更快的模型。" };
+  }
+  if (code.startsWith("upstream_service_unavailable")) {
+    return { code: "upstream_service_unavailable", message: "模型服务暂时不可用，请稍后重试。" };
+  }
+  if (code.startsWith("upstream_non_json_response")) {
+    return { code: "upstream_non_json_response", message: "模型服务返回了无法识别的响应，请检查所选协议和模型服务状态。" };
+  }
+  if (["model_endpoint_not_allowed", "model_endpoint_private_network_not_allowed", "model_endpoint_resolution_failed"].includes(code)) {
+    return { code, message: "Base URL 不符合安全限制。兼容 API 仅允许可解析为公网地址的 HTTPS 服务；本地模型仅允许 localhost / 127.0.0.1。" };
+  }
+  return { code: "model_request_failed", message: "模型服务暂时不可用，请检查配置或稍后重试。" };
+}
+
 function completionUrl(baseUrl: string, provider: ModelProviderId) {
   return `${assertAllowedModelBaseUrl(provider, baseUrl).replace(/\/chat\/completions$/i, "")}/chat/completions`;
 }
@@ -68,7 +109,7 @@ export function modelListUrl(baseUrl: string, provider: ModelProviderId) {
 
 export async function requestModelText(apiKey: string, baseUrl: string, model: string, prompt: string, provider: ModelProviderId = "openai", maxTokens?: number) {
   const anthropic = provider === "anthropic";
-  const allowedBaseUrl = assertAllowedModelBaseUrl(provider, baseUrl);
+  const allowedBaseUrl = await assertSafeModelEndpoint(provider, baseUrl);
   const body: Record<string, unknown> = anthropic
     ? { model, max_tokens: maxTokens ?? 2048, temperature: 0.2, messages: [{ role: "user", content: prompt }] }
     : { model, messages: [{ role: "user", content: prompt }], temperature: 0.2, ...(maxTokens ? { max_tokens: maxTokens } : {}) };
@@ -82,11 +123,17 @@ export async function requestModelText(apiKey: string, baseUrl: string, model: s
       body: JSON.stringify(body),
       signal: controller.signal,
     });
-    const payload = await upstream.json().catch((error) => {
-      if (controller.signal.aborted) throw new Error("upstream_timeout_模型响应超过 7 分钟仍未完成，请稍后重试或改用更快的模型");
-      throw new Error(`upstream_body_read_${error instanceof Error ? error.message : "failed"}`);
+    const raw = await upstream.text().catch(() => {
+      if (controller.signal.aborted) throw new Error("upstream_timeout");
+      throw new Error("upstream_body_read_failed");
     });
-    if (!upstream.ok) throw new Error(`upstream_${upstream.status}`);
+    if (!upstream.ok) throw new Error(upstreamErrorCode(upstream.status));
+    let payload: unknown;
+    try {
+      payload = JSON.parse(raw) as unknown;
+    } catch {
+      throw new Error("upstream_non_json_response");
+    }
     const text = extractResponseText(payload);
     if (!text) {
       const diagnostic = responseDiagnostic(payload, `http=${upstream.status} elapsed_ms=${Date.now() - startedAt}`);
@@ -105,7 +152,7 @@ export async function requestJsonWithOneRepair<T>({ apiKey, baseUrl, model, prov
     raw = await requestModelText(apiKey, baseUrl, model, prompt, provider, maxTokens);
   } catch (error) {
     // 空响应或超时多为瞬时抖动：自动重试一次，避免偶发失败直接进入本地兜底。
-    if (error instanceof Error && /empty_model_response|upstream_timeout|upstream_5/.test(error.message)) {
+    if (error instanceof Error && /empty_model_response|upstream_timeout|upstream_service_unavailable/.test(error.message)) {
       console.error("[ai-json] transient model failure, retrying once:", error.message.slice(0, 200));
       raw = await requestModelText(apiKey, baseUrl, model, prompt, provider, maxTokens);
     } else {

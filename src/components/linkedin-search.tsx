@@ -3,6 +3,9 @@
 import { FormEvent, useEffect, useState } from "react";
 import type { CandidateProfile } from "@/lib/domain";
 import { createSearchPlan } from "@/lib/search-strategy";
+import { loadPortalSearchSession, savePortalSearchSession } from "@/lib/storage";
+import { SearchPagination } from "@/components/search-pagination";
+import { hasRepeatedSearchResults } from "@/lib/search-pagination";
 
 type LinkedinJob = { id: string; title: string; company?: string; location?: string; date?: string; url: string };
 type ImportedJob = { title: string; company: string; location: string; salary: string; sourceUrl: string; description?: string };
@@ -18,6 +21,8 @@ export function LinkedinSearch({ profile, onImport }: Props) {
   const [jobage, setJobage] = useState("30");
   const [remote, setRemote] = useState("");
   const [results, setResults] = useState<LinkedinJob[]>([]);
+  const [page, setPage] = useState(1);
+  const [hasNext, setHasNext] = useState(false);
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
   const [loadingDetail, setLoadingDetail] = useState<string | null>(null);
@@ -36,6 +41,20 @@ export function LinkedinSearch({ profile, onImport }: Props) {
       .catch(() => setEnvironmentProxy(false));
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    void loadPortalSearchSession("linkedin").then((session) => {
+      if (!active || !session) return;
+      setQuery(session.query);
+      setLocation(session.filters.location || "Guangzhou, Guangdong, China");
+      setJobage(session.filters.jobage || "30");
+      setRemote(session.filters.remote || "");
+      setResults(session.results as LinkedinJob[]);
+      setMessage(session.message || `已恢复 ${session.results.length} 个最近搜索结果。`);
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, []);
+
   async function discoverProxy() {
     setDetectingProxy(true);
     setMessage("正在检测本机 PAC，并验证 LinkedIn 连通性…");
@@ -52,17 +71,35 @@ export function LinkedinSearch({ profile, onImport }: Props) {
 
   async function search(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    await searchPage(1);
+  }
+
+  async function searchPage(pageNumber: number) {
     setLoading(true);
     setMessage("正在通过当前会话代理读取 LinkedIn 公开职位…");
     try {
-      const response = await fetch("/api/linkedin/search", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query, location, jobage: Number(jobage) || undefined, remote: remote || undefined, limit: 10, proxy: proxy || undefined }) });
-      const data = await response.json() as { results?: LinkedinJob[]; error?: string };
-      if (!response.ok) { setResults([]); setMessage(data.error || "LinkedIn 搜索暂不可用。"); return; }
+      const response = await fetch("/api/linkedin/search", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query, location, jobage: Number(jobage) || undefined, remote: remote || undefined, page: pageNumber, limit: 10, proxy: proxy || undefined }) });
+      const data = await response.json() as { results?: LinkedinJob[]; error?: string; meta?: { page?: number; hasNext?: boolean } };
+      if (!response.ok) { setMessage(`${data.error || "LinkedIn 搜索暂不可用。"}${results.length ? " 已保留上一轮搜索结果。" : ""}`); return; }
       const next = data.results ?? [];
+      if (pageNumber > 1 && hasRepeatedSearchResults(results, next)) {
+        setHasNext(false);
+        setMessage("LinkedIn 未返回不同的下一页职位，已停止继续翻页。请检查代理后重试。");
+        return;
+      }
       setResults(next);
-      setMessage(`找到 ${next.length} 个公开职位。读取详情后可带入 JD 工作区。`);
-    } catch { setResults([]); setMessage("LinkedIn 搜索暂不可用，请检查代理连通性或稍后低频重试。"); }
+      setPage(data.meta?.page ?? pageNumber);
+      setHasNext(Boolean(data.meta?.hasNext));
+      const completedMessage = `第 ${data.meta?.page ?? pageNumber} 页找到 ${next.length} 个公开职位。读取详情后可带入 JD 工作区。`;
+      setMessage(completedMessage);
+      void savePortalSearchSession({ portal: "linkedin", query, filters: { location, jobage, remote }, results: next, message: completedMessage, completedAt: new Date().toISOString() }).catch(() => undefined);
+    } catch { setMessage(`LinkedIn 搜索暂不可用，请检查代理连通性或稍后低频重试。${results.length ? " 已保留上一轮搜索结果。" : ""}`); }
     finally { setLoading(false); }
+  }
+
+  function changePage(nextPage: number) {
+    if (nextPage < 1 || loading) return;
+    void searchPage(nextPage);
   }
 
   async function importDetail(job: LinkedinJob) {
@@ -84,6 +121,8 @@ export function LinkedinSearch({ profile, onImport }: Props) {
       <form onSubmit={search}><div className="form-grid"><div className="field full"><label htmlFor="linkedin-proxy">本次会话代理地址（可选）</label><input id="linkedin-proxy" type="password" autoComplete="off" value={proxy} onChange={(event) => setProxy(event.target.value)} placeholder="自动检测后填入；也可手动填写 http://127.0.0.1:7897" /><small>仅保存在当前页面内存，刷新后清除。</small></div><div className="field"><label htmlFor="linkedin-query">关键词</label><input id="linkedin-query" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="例如：AI Product Manager" /></div><div className="field"><label htmlFor="linkedin-location">地点</label><input id="linkedin-location" value={location} onChange={(event) => setLocation(event.target.value)} required /></div><div className="field"><label htmlFor="linkedin-age">发布时间</label><select id="linkedin-age" value={jobage} onChange={(event) => setJobage(event.target.value)}><option value="">不限</option><option value="1">1 天内</option><option value="7">7 天内</option><option value="14">14 天内</option><option value="30">30 天内</option></select></div><div className="field"><label htmlFor="linkedin-remote">办公方式</label><select id="linkedin-remote" value={remote} onChange={(event) => setRemote(event.target.value)}><option value="">不限</option><option value="remote">远程</option><option value="hybrid">混合</option><option value="onsite">现场</option></select></div></div><div className="form-actions"><button className="primary" disabled={loading}>{loading ? "搜索中…" : "搜索 LinkedIn 公开职位"}</button></div></form>
     </section>
     {message && <div className="callout">{message}</div>}
+    {results.length > 0 && <SearchPagination page={page} hasNext={hasNext} loading={loading} onPageChange={changePage} />}
     <section className="grid">{results.map((job) => <article className="card" key={job.id || job.url}><div className="card-head"><h2>{job.title}</h2><span>{job.date || "发布时间待确认"}</span></div><p>{job.company || "公司待确认"} · {job.location || "地点待确认"}</p><div className="form-actions"><a className="secondary link-button" href={job.url} target="_blank" rel="noreferrer">打开 LinkedIn 职位页</a><button className="primary" disabled={loadingDetail === job.id} onClick={() => void importDetail(job)}>{loadingDetail === job.id ? "读取详情中…" : "读取详情并带入 JD"}</button></div></article>)}</section>
+    {results.length > 0 && <SearchPagination page={page} hasNext={hasNext} loading={loading} onPageChange={changePage} />}
   </>;
 }

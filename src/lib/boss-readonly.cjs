@@ -2,6 +2,7 @@ const { chromium } = require("playwright");
 
 const CDP_URL = process.env.BOSS_CDP_URL || "http://127.0.0.1:9222";
 const HOST_SUFFIX = "zhipin.com";
+const KNOWN_CITY_CODES = { 广州: "101280100", 深圳: "101280600", 北京: "101010100", 上海: "101020100", 杭州: "101210100", 成都: "101270100" };
 
 function isBossUrl(value) {
   try {
@@ -14,6 +15,38 @@ function isBossUrl(value) {
 
 function compact(value) {
   return String(value || "").replace(/\s+/g, " ").trim();
+}
+
+function normalizeCityName(value) {
+  return String(value || "").trim().replace(/市$/, "");
+}
+
+function findCityCode(value, target) {
+  if (!value || typeof value !== "object") return "";
+  if (Array.isArray(value)) {
+    for (const item of value) { const code = findCityCode(item, target); if (code) return code; }
+    return "";
+  }
+  const record = value;
+  const name = normalizeCityName(record.name || record.cityName || record.displayName || record.areaName);
+  const code = String(record.code || record.cityCode || record.id || record.value || "").replace(/\D/g, "");
+  if (name === target && code.length >= 5) return code;
+  for (const item of Object.values(record)) { const nested = findCityCode(item, target); if (nested) return nested; }
+  return "";
+}
+
+async function resolveCityCode(cityName) {
+  const normalized = normalizeCityName(cityName);
+  if (!normalized) return KNOWN_CITY_CODES.广州;
+  if (KNOWN_CITY_CODES[normalized]) return KNOWN_CITY_CODES[normalized];
+  try {
+    const response = await fetch("https://www.zhipin.com/wapi/zpCommon/data/city.json", { headers: { "user-agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(8000) });
+    if (!response.ok) return "";
+    const code = findCityCode(await response.json(), normalized);
+    return code || "";
+  } catch {
+    return "";
+  }
 }
 
 function isRiskControl(text) {
@@ -107,15 +140,20 @@ async function statusV2() {
 
 async function search(flags) {
   const query = String(flags.q || flags.query || flags._[0] || "").trim();
-  const cityCode = String(flags.city || flags["city-code"] || "101280100").replace(/\D/g, "").slice(0, 12) || "101280100";
+  const requestedCity = normalizeCityName(flags["city-name"] || "");
+  const cityCode = requestedCity
+    ? await resolveCityCode(requestedCity)
+    : String(flags.city || flags["city-code"] || "101280100").replace(/\D/g, "").slice(0, 12) || "101280100";
   const limit = Math.min(Math.max(Number(flags.limit) || 10, 1), 20);
+  const pageNumber = Math.max(Number(flags.page) || 1, 1);
   if (!query) throw Object.assign(new Error("Search requires -q <keywords>"), { code: "INVALID_QUERY" });
+  if (!cityCode) throw Object.assign(new Error("City code was not found"), { code: "CITY_NOT_FOUND", recoveryAction: `暂未识别“${requestedCity}”对应的 BOSS 城市参数。请检查城市名称后重试。` });
   let page;
   let ownsPage = false;
   try {
     const { context } = await connect();
-    page = context.pages().find((candidate) => isBossUrl(candidate.url()));
-    if (!page) { page = await context.newPage(); ownsPage = true; }
+    page = await context.newPage();
+    ownsPage = true;
     let payload;
     const onResponse = async (response) => {
       if (payload || !/joblist\.json|search/i.test(response.url())) return;
@@ -126,8 +164,8 @@ async function search(flags) {
     };
     page.on("response", onResponse);
     const urls = [
-      `https://www.zhipin.com/web/geek/jobs?query=${encodeURIComponent(query)}&city=${encodeURIComponent(cityCode)}&page=1`,
-      `https://www.zhipin.com/web/geek/job?query=${encodeURIComponent(query)}&city=${encodeURIComponent(cityCode)}&page=1`,
+      `https://www.zhipin.com/web/geek/jobs?query=${encodeURIComponent(query)}&city=${encodeURIComponent(cityCode)}&page=${pageNumber}`,
+      `https://www.zhipin.com/web/geek/job?query=${encodeURIComponent(query)}&city=${encodeURIComponent(cityCode)}&page=${pageNumber}`,
     ];
     let usedUrl = "";
     for (const url of urls) {
@@ -142,7 +180,7 @@ async function search(flags) {
     if (isRiskControl(visibleText)) throw Object.assign(new Error("BOSS requires manual verification"), { code: "RISK_CONTROL", recoveryAction: "BOSS 当前要求人工安全验证。请在专用 Chrome 完成验证后低频重试；应用不会绕过验证。" });
     if (payload) {
       const results = payload.jobList.map(normalizeJob).filter((job) => job.title && job.url).slice(0, limit);
-      if (results.length) return { results, meta: { count: results.length, total: payload.resCount || 0, page_url: usedUrl, source: "network-response", auth: true, cookies_read: false } };
+      if (results.length) return { results, meta: { count: results.length, total: payload.resCount || 0, page: pageNumber, hasNext: results.length === limit || Boolean(payload.resCount && pageNumber * limit < payload.resCount), page_url: usedUrl, source: "network-response", auth: true, cookies_read: false } };
     }
     const rawJobs = await page.locator('a[href*="/job_detail/"]').evaluateAll((anchors) => anchors.map((anchor) => {
       let card = anchor;
@@ -153,7 +191,7 @@ async function search(flags) {
     const seen = new Set();
     const results = rawJobs.filter((job) => { if (seen.has(job.url)) return false; seen.add(job.url); return true; }).slice(0, limit).map((job) => ({ ...job, ...parseCardText(job.text), portal: "boss", source_site: "BOSS 直聘", availability: "unknown" }));
     if (!results.length) throw Object.assign(new Error("BOSS search redirected or returned no visible jobs"), { code: "SEARCH_REDIRECTED", recoveryAction: "BOSS 搜索入口被重定向或未显示职位。请在专用 Chrome 手动搜索一次后重试，或改为手工导入 JD。" });
-    return { results, meta: { count: results.length, total: null, page_url: usedUrl, source: "visible-page", auth: true, cookies_read: false } };
+    return { results, meta: { count: results.length, total: null, page: pageNumber, hasNext: results.length === limit, page_url: usedUrl, source: "visible-page", auth: true, cookies_read: false } };
   } finally {
     if (page && ownsPage) await page.close().catch(() => {});
   }
@@ -167,8 +205,8 @@ async function detail(flags) {
   let ownsPage = false;
   try {
     const { context } = await connect();
-    page = context.pages().find((candidate) => candidate.url().includes(`/job_detail/${jobId}`)) || context.pages().find((candidate) => isBossUrl(candidate.url()));
-    if (!page) { page = await context.newPage(); ownsPage = true; }
+    page = await context.newPage();
+    ownsPage = true;
     const url = `https://www.zhipin.com/job_detail/${jobId}.html`;
     if (!page.url().includes(`/job_detail/${jobId}`)) await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {});
     await page.waitForTimeout(1800);

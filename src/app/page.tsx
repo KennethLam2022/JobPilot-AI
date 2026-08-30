@@ -10,6 +10,7 @@ import { extractCandidateFacts, mergeCandidateFacts } from "@/lib/candidate-fact
 import { extractProjectEvidenceLocally, normalizeProjectEvidenceDraft, ProjectEvidenceDraft } from "@/lib/project-evidence";
 import { extractResumeStructure, mergeResumeStructure, resumeStructureQualityWarnings, selectPreferredResumeStructure } from "@/lib/resume-structure";
 import { confirmedProfileContext, profileCompletionGaps } from "@/lib/profile-context";
+import { buildStarDraftsFromEvidence } from "@/lib/star-drafts";
 import { CandidateEvidence, CandidateFact, CandidateFactField, CandidateFactStatus, CandidateProfile, createProfileRevision, createTaskRun, createUserFieldEvidence, effectiveAvailability, InterviewFeedback, isFollowUpDue, JobFieldEvidence, JobWorkspace, createJob, emptyProfile, ProfileRevision, ProfileSourceDocument, transitionTaskRun, withJobViewedAt } from "@/lib/domain";
 import { generateInterviewPackage } from "@/lib/interview";
 import { generateApplicationFields, generateCommunicationDraft, generateCoverLetter, generateCvOutline } from "@/lib/materials";
@@ -19,6 +20,7 @@ import { clearPersistedModelConfig, clearWorkspaceScope, createBackup, loadPersi
 import type { ClearScope } from "@/lib/storage";
 
 const AssistantCenter = dynamic(() => import("@/components/assistant-center").then((module) => module.AssistantCenter));
+const ArchiveCenter = dynamic(() => import("@/components/archive-center").then((module) => module.ArchiveCenter));
 const BossSearch = dynamic(() => import("@/components/boss-search").then((module) => module.BossSearch));
 const CandidatePool = dynamic(() => import("@/components/candidate-pool").then((module) => module.CandidatePool));
 const Dashboard = dynamic(() => import("@/components/dashboard").then((module) => module.Dashboard));
@@ -36,6 +38,7 @@ const ZhilianSearch = dynamic(() => import("@/components/zhilian-search").then((
 
 type ProfileTextField = "name" | "city" | "targetRoles" | "salary" | "education" | "experience" | "strengths" | "constraints";
 type DiscoverMode = "platforms" | "liepin" | "boss" | "51job" | "zhilian" | "linkedin" | "import";
+type ImportedPortalJob = { title: string; company: string; location: string; salary: string; sourceUrl: string; description?: string };
 
 const emptyJobForm = { title: "", company: "", source: "手工 JD", sourceUrl: "", location: "", salary: "", workMode: "", description: "" };
 
@@ -92,11 +95,17 @@ export default function Home() {
   }, []);
   const profileFields: ProfileTextField[] = ["name", "city", "targetRoles", "salary", "education", "experience", "strengths", "constraints"];
   const completed = profileFields.filter((field) => profile[field].trim()).length;
-  const candidateJobs = jobs.filter((job) => job.lifecycle !== "not_interested");
-  const staleJobs = candidateJobs.filter((job) => effectiveAvailability(job) === "stale");
+  const archivedJobs = jobs.filter((job) => Boolean(job.archivedAt));
+  const trackedJobs = jobs.filter((job) => !job.archivedAt);
+  const candidatePoolJobs = trackedJobs.filter((job) => job.applicationStatus === "not_applied");
+  const interviewJobs = trackedJobs.filter((job) => job.applicationStatus !== "not_applied");
+  const candidateSelectedJob = candidatePoolJobs.find((job) => job.id === selectedId) ?? candidatePoolJobs[0] ?? null;
+  const interviewSelectedJob = interviewJobs.find((job) => job.id === selectedId) ?? interviewJobs[0] ?? null;
+  const archiveSelectedJob = archivedJobs.find((job) => job.id === selectedId) ?? archivedJobs[0] ?? null;
+  const staleJobs = trackedJobs.filter((job) => effectiveAvailability(job) === "stale");
   const completion = Math.round((completed / profileFields.length) * 100);
   const profileGaps = profileCompletionGaps(profile);
-  const affectedJobs = jobsNeedingReanalysis(candidateJobs, profile);
+  const affectedJobs = jobsNeedingReanalysis(trackedJobs, profile);
 
   function navigate(next: AppView, preserveNotice = false) { if (!preserveNotice) setNotice(""); setView(next); }
   function updateModelConfig(config: SessionModelConfig) {
@@ -127,7 +136,7 @@ export default function Home() {
   function resolveProfileConflict(id: string, action: "keep_current" | "accept_incoming" | "dismissed") { setProfile((current) => { const conflict = current.importConflicts.find((item) => item.id === id); let next = { ...current, importConflicts: current.importConflicts.map((item) => item.id === id ? { ...item, status: action } : item) }; if (conflict && action === "accept_incoming" && ["教育经历", "工作与项目经历", "能力与项目关键词", "求职条件", "薪资信息", "目标岗位"].includes(conflict.field)) { const field = ({ "教育经历": "education", "工作与项目经历": "experience", "能力与项目关键词": "strengths", "求职条件": "constraints", "薪资信息": "salary", "目标岗位": "targetRoles" } as const)[conflict.field as "教育经历"]; next = { ...next, [field]: conflict.incomingValue }; } void saveProfile(next); return next; }); }
   function applyAssistantProfileUpdate(field: CandidateFactField, value: string) { setProfile((current) => { const changed = { ...current, [field]: current[field] ? `${current[field]}\n${value}` : value }; const next = { ...changed, revisions: [createProfileRevision(changed, "assistant_confirmed"), ...changed.revisions].slice(0, 12) }; void saveProfile(next).catch(() => setNotice("资料保存失败，请检查浏览器存储权限。")); return next; }); setNotice(`已将确认内容写入${field}，建议回到候选库重新分析相关职位。`); }
   function updateFactStatus(id: string, status: CandidateFactStatus) { setProfile((current) => { const next = { ...current, facts: current.facts.map((fact) => fact.id === id ? { ...fact, status } : fact) }; void saveProfile(next); return next; }); }
-  function saveEvidence(evidence: CandidateEvidence) { setProfile((current) => { const next = { ...current, evidenceLibrary: [evidence, ...current.evidenceLibrary.filter((item) => item.id !== evidence.id)] }; void saveProfile(next).catch(() => setNotice("项目证据保存失败，请检查浏览器存储权限。")); return next; }); setNotice("项目证据已保存；仅已确认条目会用于后续定向 CV 和面试准备。"); }
+  function saveEvidence(evidence: CandidateEvidence) { setProfile((current) => { const evidenceLibrary = [evidence, ...current.evidenceLibrary.filter((item) => item.id !== evidence.id)]; const generatedStars = buildStarDraftsFromEvidence(evidenceLibrary, current.starLibrary); const next = { ...current, evidenceLibrary, starLibrary: [...current.starLibrary, ...generatedStars] }; void saveProfile(next).catch(() => setNotice("项目证据保存失败，请检查浏览器存储权限。")); if (generatedStars.length) setNotice(`项目证据已保存，并自动生成 ${generatedStars.length} 条待确认 STAR 草稿。`); return next; }); if (!evidence.title.trim()) setNotice("项目证据已保存；仅已确认条目会用于后续定向 CV 和面试准备。"); }
   function deleteEvidence(id: string) { setProfile((current) => { const next = { ...current, evidenceLibrary: current.evidenceLibrary.filter((item) => item.id !== id) }; void saveProfile(next).catch(() => setNotice("项目证据删除失败，请检查浏览器存储权限。")); return next; }); }
   function evidenceFromDraft(draft: ProjectEvidenceDraft, source: CandidateEvidence["source"], sourceDocumentId?: string): CandidateEvidence { const now = new Date().toISOString(); return { ...normalizeProjectEvidenceDraft(draft), id: `evidence_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, source, sourceDocumentId, status: "needs_confirmation", createdAt: now, updatedAt: now }; }
   function mergePendingEvidence(current: CandidateProfile, additions: CandidateEvidence[]) { const known = new Set(current.evidenceLibrary.map((item) => `${item.title.toLowerCase()}|${item.actions.toLowerCase()}`)); const fresh = additions.filter((item) => { const key = `${item.title.toLowerCase()}|${item.actions.toLowerCase()}`; if (known.has(key)) return false; known.add(key); return true; }); return [...fresh, ...current.evidenceLibrary]; }
@@ -239,6 +248,23 @@ export default function Home() {
     void parseFile(file, "resume", "other");
   }
 
+  function beginImportedJob(job: ImportedPortalJob, source: string) {
+    setJobForm({ ...emptyJobForm, ...job, source, description: job.description ?? "" });
+    setFileMessage("");
+    setJobParseInfo(null);
+    setDiscoverMode("import");
+  }
+
+  function discardJobDraft() {
+    const hasDraft = Boolean(jobForm.title.trim() || jobForm.company.trim() || jobForm.sourceUrl.trim() || jobForm.location.trim() || jobForm.salary.trim() || jobForm.workMode.trim() || jobForm.description.trim());
+    if (hasDraft && !window.confirm("放弃当前未创建的职位 JD 吗？已填写内容不会保存到候选库。")) return;
+    setJobForm(emptyJobForm);
+    setFileMessage("");
+    setJobParseInfo(null);
+    setNotice("已放弃当前 JD 草稿，可以继续选择新的职位。");
+    setDiscoverMode("platforms");
+  }
+
   function saveCurrentProfile(event: FormEvent<HTMLFormElement>) { event.preventDefault(); const next = { ...profile, revisions: [createProfileRevision(profile, "manual_save"), ...profile.revisions].slice(0, 12) }; setProfile(next); void saveProfile(next).then(() => { setNotice("画像已保存到本机数据仓库。"); navigate("home", true); }).catch(() => setNotice("画像保存失败，请检查浏览器存储权限。")); }
   function restoreProfileRevision(revision: ProfileRevision) { if (!window.confirm("恢复会替换当前基础资料，并新建一条恢复版本。是否继续？")) return; const restored = { ...profile, ...revision.snapshot }; const next = { ...restored, revisions: [createProfileRevision(restored, "restore"), ...restored.revisions].slice(0, 12) }; setProfile(next); void saveProfile(next).then(() => setNotice("已恢复画像版本，建议重新分析相关职位。")); }
   function createWorkspace(event: FormEvent<HTMLFormElement>) {
@@ -270,6 +296,22 @@ export default function Home() {
   }
   function updateJob(change: Partial<JobWorkspace>, activity?: JobWorkspace["activityLog"][number]) { if (!selectedJob) return; persistJobs(jobs.map((job) => job.id === selectedJob.id ? { ...job, ...change, updatedAt: new Date().toISOString(), activityLog: activity ? [activity, ...job.activityLog] : job.activityLog } : job)); }
   function updateJobById(jobId: string, change: Partial<JobWorkspace>, activity?: JobWorkspace["activityLog"][number]) { persistJobs(jobs.map((job) => job.id === jobId ? { ...job, ...change, updatedAt: new Date().toISOString(), activityLog: activity ? [activity, ...job.activityLog] : job.activityLog } : job)); }
+  function archiveJob(job: JobWorkspace) {
+    const archivedAt = new Date().toISOString();
+    const archiveKind = job.applicationStatus === "not_applied" ? "candidate" : "process_completed";
+    updateJobById(job.id, { archivedAt, archiveKind, archiveReason: archiveKind === "candidate" ? "不再考虑" : "投递流程完成或不再跟进" }, { id: `activity_${Date.now()}`, createdAt: archivedAt, type: "lifecycle", summary: `${archiveKind === "candidate" ? "候选归档" : "流程归档"}；所有历史资料已保留` });
+    setSelectedId(job.id);
+    setNotice(`已归档“${job.title}”。职位、JD、分析、材料和面试记录均已保留。`);
+    navigate("archive", true);
+  }
+
+  function restoreArchivedJob(job: JobWorkspace) {
+    updateJobById(job.id, { archivedAt: undefined, archiveKind: undefined, archiveReason: undefined, lifecycle: job.applicationStatus === "not_applied" ? "analyzed" : "applied" }, { id: `activity_${Date.now()}`, createdAt: new Date().toISOString(), type: "lifecycle", summary: "从职位归档恢复到日常流程" });
+    setSelectedId(job.id);
+    const target = job.applicationStatus === "not_applied" ? "workspace" : "interview";
+    setNotice(`已恢复“${job.title}”到${target === "workspace" ? "候选库" : "面试中心"}。`);
+    navigate(target, true);
+  }
   function markJobViewed(id: string) { const now = new Date().toISOString(); persistJobs(jobs.map((job) => job.id === id ? withJobViewedAt(job, now) : job)); }
   async function runAnalysis(requestedReason?: "user_correction" | "interview_feedback", correction?: string, jobOverride?: JobWorkspace, retryOf?: string) {
     const targetJob = jobOverride ?? selectedJob;
@@ -279,6 +321,11 @@ export default function Home() {
     let usedModel = false;
     let fallbackReason = "";
     let schemaRepaired = false;
+    let companyIntegrity: import("@/lib/domain").CompanyIntegrityReport | undefined;
+    try {
+      const integrityResponse = await fetch("/api/company-integrity", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ company: targetJob.company }) });
+      if (integrityResponse.ok) companyIntegrity = await integrityResponse.json() as import("@/lib/domain").CompanyIntegrityReport;
+    } catch { /* 企业信息增强失败不阻断职位分析 */ }
     if (isSessionModelConfigured(modelConfig)) {
       try {
         const response = await fetch("/api/ai/job-analysis", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ apiKey: modelConfig.apiKey, baseUrl: modelConfig.baseUrl, model: modelConfig.model, provider: modelConfig.provider, job: { title: targetJob.title, company: targetJob.company, location: targetJob.location, salary: targetJob.salary, workMode: targetJob.workMode, description: targetJob.description }, profile: confirmedProfileContext(profile) }) });
@@ -287,7 +334,8 @@ export default function Home() {
         else fallbackReason = result.error || `模型服务返回 ${response.status}`;
       } catch { fallbackReason = "模型服务连接失败"; }
     }
-    const snapshot = createAnalysisSnapshot(targetJob, profile, requestedReason, modelResult, { executionPath: usedModel ? "model" : isSessionModelConfigured(modelConfig) ? "model_fallback" : "local", fallbackReason: fallbackReason || undefined, modelName: usedModel ? modelConfig.model : undefined, schemaRepaired });
+    const snapshot = createAnalysisSnapshot(targetJob, profile, requestedReason, modelResult ? { ...modelResult, companyIntegrity } : undefined, { executionPath: usedModel ? "model" : isSessionModelConfigured(modelConfig) ? "model_fallback" : "local", fallbackReason: fallbackReason || undefined, modelName: usedModel ? modelConfig.model : undefined, schemaRepaired });
+    if (!modelResult && companyIntegrity) snapshot.companyIntegrity = companyIntegrity;
     const correctionRecord = correction?.trim() ? { id: `correction_${Date.now()}`, createdAt: new Date().toISOString(), note: correction.trim() } : undefined;
     persistJobs(jobs.map((job) => job.id === targetJob.id ? { ...job, score: snapshot.score, structuredAnalysis: snapshot.jdAnalysis, gaps: snapshot.gaps, redFlags: snapshot.redFlags, analysisHistory: [snapshot, ...job.analysisHistory], matchCorrections: correctionRecord ? [correctionRecord, ...job.matchCorrections] : job.matchCorrections, lifecycle: "analyzed", updatedAt: new Date().toISOString(), activityLog: [{ id: `activity_${Date.now()}`, createdAt: new Date().toISOString(), type: "analysis", summary: `完成职位分析：${analysisReasonLabel(snapshot.reason)}（${analysisExecutionLabel(snapshot)}）` }, ...job.activityLog] } : job));
     await finishTask(taskRun.task, taskRun.previous, "succeeded");
@@ -326,6 +374,14 @@ export default function Home() {
     navigate("interview", true);
   }
   function saveInterviewFeedback(jobId: string, feedback: Omit<InterviewFeedback, "id" | "createdAt">) { const now = new Date().toISOString(); const record = { id: `feedback_${Date.now()}`, createdAt: now, ...feedback }; const nextJobs = jobs.map((job) => job.id === jobId ? { ...job, interviewFeedback: [record, ...job.interviewFeedback], updatedAt: now, activityLog: [{ id: `activity_${Date.now()}`, createdAt: now, type: "feedback" as const, summary: `记录面试反馈：${feedback.outcome}` }, ...job.activityLog] } : job); persistJobs(nextJobs); setNotice("面试反馈已记录，可生成该职位的新版本准备包。"); }
+  async function requestModelMaterial(job: JobWorkspace, materialType: "cv" | "cover_letter") {
+    if (!isSessionModelConfigured(modelConfig)) return undefined;
+    const response = await fetch("/api/ai/materials", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ apiKey: modelConfig.apiKey, baseUrl: modelConfig.baseUrl, model: modelConfig.model, provider: modelConfig.provider, materialType, job: { title: job.title, company: job.company, location: job.location, salary: job.salary, workMode: job.workMode, description: job.description, score: job.score, gaps: job.gaps, redFlags: job.redFlags, jdAnalysis: job.analysisHistory[0]?.jdAnalysis ?? null }, profile: confirmedProfileContext(profile) }) });
+    const result = await response.json() as import("@/lib/materials").MaterialContent & { error?: string; repaired?: boolean };
+    if (!response.ok || result.error || !result.sections?.length) throw new Error(result.error || `模型服务返回 ${response.status}`);
+    return { content: { sections: result.sections, warnings: result.warnings ?? [], optimizationNotes: result.optimizationNotes ?? [] }, repaired: Boolean(result.repaired) };
+  }
+
   async function generateMaterial(job: JobWorkspace, retryOf?: string) {
     const taskRun = await beginTask("materials", `定向材料：${job.title}`, { jobId: job.id }, retryOf);
     const existing = materials.filter((item) => item.jobId === job.id);
@@ -335,10 +391,8 @@ export default function Home() {
     if (isSessionModelConfigured(modelConfig)) {
       setNotice("正在使用会话模型整理定向材料…");
       try {
-        const response = await fetch("/api/ai/materials", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ apiKey: modelConfig.apiKey, baseUrl: modelConfig.baseUrl, model: modelConfig.model, provider: modelConfig.provider, job: { title: job.title, company: job.company, location: job.location, salary: job.salary, workMode: job.workMode, description: job.description, score: job.score, gaps: job.gaps, redFlags: job.redFlags }, profile: confirmedProfileContext(profile) }) });
-        const result = await response.json() as import("@/lib/materials").MaterialContent & { error?: string; repaired?: boolean };
-        if (response.ok && !result.error && result.sections?.length) { optimized = { sections: result.sections, warnings: result.warnings ?? [] }; repaired = Boolean(result.repaired); }
-        else fallbackReason = result.error || `模型服务返回 ${response.status}`;
+        const result = await requestModelMaterial(job, "cv");
+        if (result) { optimized = result.content; repaired = result.repaired; }
       } catch { fallbackReason = "模型服务连接失败"; }
     }
     const next = generateCvOutline(job, profile, existing.length + 1, optimized);
@@ -356,7 +410,23 @@ export default function Home() {
     void saveMaterialPackages(nextMaterials).catch(() => setNotice("沟通草稿保存失败，请检查浏览器存储权限。"));
     setNotice("已生成沟通草稿，请根据真实经历和实际联系人自行修改后发送。");
   }
-  function generateCoverLetterMaterial(job: JobWorkspace) { const existing = materials.filter((item) => item.jobId === job.id && item.type === "cover_letter"); const next = generateCoverLetter(job, profile, existing.length + 1); const nextMaterials = [next, ...materials]; setMaterials(nextMaterials); void saveMaterialPackages(nextMaterials).catch(() => setNotice("求职信草稿保存失败，请检查浏览器存储权限。")); setNotice("已生成求职信草稿，请基于真实经历修改后由本人发送。"); }
+  async function generateCoverLetterMaterial(job: JobWorkspace) {
+    const existing = materials.filter((item) => item.jobId === job.id && item.type === "cover_letter");
+    let optimized: import("@/lib/materials").MaterialContent | undefined;
+    let modelUsed = false;
+    try {
+      if (isSessionModelConfigured(modelConfig)) {
+        setNotice("正在使用会话模型结合职位要求生成求职信…");
+        const result = await requestModelMaterial(job, "cover_letter");
+        if (result) { optimized = result.content; modelUsed = true; }
+      }
+    } catch { /* 使用本地求职信模板兜底 */ }
+    const next = generateCoverLetter(job, profile, existing.length + 1, optimized);
+    const nextMaterials = [next, ...materials];
+    setMaterials(nextMaterials);
+    void saveMaterialPackages(nextMaterials).catch(() => setNotice("求职信保存失败，请检查浏览器存储权限。"));
+    setNotice(`已生成岗位级求职信${modelUsed ? "（已结合 JD 与确认画像）" : "（本地规则）"}，请人工核对后自行发送。`);
+  }
   function generateApplicationFieldMaterial(job: JobWorkspace) { const existing = materials.filter((item) => item.jobId === job.id && item.type === "application_fields"); const next = generateApplicationFields(job, profile, existing.length + 1); const nextMaterials = [next, ...materials]; setMaterials(nextMaterials); void saveMaterialPackages(nextMaterials).catch(() => setNotice("网申字段包保存失败，请检查浏览器存储权限。")); setNotice("已生成网申字段包，仅供人工复制，不会填写或提交外部表单。"); }
   function saveEditedMaterial(base: import("@/lib/domain").MaterialPackage, sections: import("@/lib/domain").MaterialPackage["sections"]) {
     const version = Math.max(0, ...materials.filter((item) => item.jobId === base.jobId && item.type === base.type).map((item) => item.version)) + 1;
@@ -366,6 +436,13 @@ export default function Home() {
     setMaterials(nextMaterials);
     void saveMaterialPackages(nextMaterials).catch(() => setNotice("材料版本保存失败，请检查浏览器存储权限。"));
     setNotice(`已保存 ${base.title} V${version}，原版本仍可随时查看或恢复。`);
+  }
+  function deleteMaterial(material: import("@/lib/domain").MaterialPackage) {
+    if (!window.confirm(`确定删除“${material.title} V${material.version}”吗？删除后不可恢复。`)) return;
+    const nextMaterials = materials.filter((item) => item.id !== material.id);
+    setMaterials(nextMaterials);
+    void saveMaterialPackages(nextMaterials).catch(() => setNotice("材料删除失败，请检查浏览器存储权限。"));
+    setNotice(`已删除 ${material.title} V${material.version}；如有历史版本，页面会显示上一版本。`);
   }
   function saveMockAnswer(jobId: string, version: number, prompt: { id: string; category: "HR" | "业务" | "专业" | "终面"; question: string; source: "prepared" | "followup"; followUpOf?: string }, answer: string) { const now = new Date().toISOString(); const existing = mockSessions.find((item) => item.jobId === jobId && item.packageVersion === version); const entry = { questionId: prompt.id, question: prompt.question, category: prompt.category, source: prompt.source, followUpOf: prompt.followUpOf, answer, feedback: reviewAnswer(answer) }; const nextSession = existing ? { ...existing, updatedAt: now, answers: [entry, ...existing.answers.filter((item) => item.questionId !== prompt.id)] } : { id: `mock_${Date.now()}`, jobId, packageVersion: version, startedAt: now, updatedAt: now, scenario: "mixed" as const, practiceGoal: "full_round" as const, answers: [entry] }; const next = existing ? [nextSession, ...mockSessions.filter((item) => item.id !== existing.id)] : [nextSession, ...mockSessions]; setMockSessions(next); void saveMockInterviewSessions(next).catch(() => setNotice("模拟回答保存失败，请检查浏览器存储权限。")); }
   function exportLocalData() { const blob = new Blob([JSON.stringify(createBackup({ profile, jobs, interviews, mockSessions, materials }), null, 2)], { type: "application/json" }); const url = URL.createObjectURL(blob); const anchor = document.createElement("a"); anchor.href = url; anchor.download = "JobPilotAI-本地数据备份.json"; anchor.click(); URL.revokeObjectURL(url); }
@@ -390,6 +467,7 @@ export default function Home() {
     }).catch(() => setNotice("清理失败，请检查浏览器存储权限。"));
   }
 
-  const body = view === "home" ? <Dashboard completion={completion} completed={completed} candidateJobs={candidateJobs.length} verifiedJobs={candidateJobs.filter((job) => effectiveAvailability(job) === "online").length} staleJobs={staleJobs.length} dueFollowUps={candidateJobs.filter((job) => isFollowUpDue(job)).length} appliedJobs={candidateJobs.filter((job) => job.applicationStatus !== "not_applied").length} affectedJobs={affectedJobs.length} gaps={profileGaps} profile={profile} onProfileChange={setProfile} onProfileSave={saveColdStartProfile} onProfile={() => navigate("profile")} onJobs={() => { setDiscoverMode("import"); navigate("discover"); }} onPlatforms={() => { setDiscoverMode("platforms"); navigate("discover"); }} onOpenModelSettings={() => navigate("settings")} onReanalyze={reanalyzeAffectedJobs} onImportFiles={(files, kind) => files.forEach((file) => void parseFile(file, "resume", kind))} onPasteProfile={importPastedProfile} resumeMessage={resumeMessage} /> : view === "profile" ? <ProfileForm profile={profile} onFactStatus={updateFactStatus} onApplyFact={applyFact} onRestoreRevision={restoreProfileRevision} onSaveEvidence={saveEvidence} onDeleteEvidence={deleteEvidence} onChange={updateProfile} onStructuredChange={updateStructuredProfile} onQuickSave={saveColdStartProfile} onClearProfile={clearCandidateProfile} onBack={() => navigate("home")} onSave={saveCurrentProfile} /> : view === "discover" ? <><div className="tab-row"><button className={discoverMode === "platforms" ? "filter active" : "filter"} onClick={() => setDiscoverMode("platforms")}>招聘平台</button><button className={discoverMode === "liepin" ? "filter active" : "filter"} onClick={() => setDiscoverMode("liepin")}>猎聘搜索</button><button className={discoverMode === "boss" ? "filter active" : "filter"} onClick={() => setDiscoverMode("boss")}>BOSS 搜索</button><button className={discoverMode === "51job" ? "filter active" : "filter"} onClick={() => setDiscoverMode("51job")}>51job 搜索</button><button className={discoverMode === "zhilian" ? "filter active" : "filter"} onClick={() => setDiscoverMode("zhilian")}>智联搜索</button><button className={discoverMode === "linkedin" ? "filter active" : "filter"} onClick={() => setDiscoverMode("linkedin")}>LinkedIn 搜索</button><button className={discoverMode === "import" ? "filter active" : "filter"} onClick={() => setDiscoverMode("import")}>导入 JD</button></div>{discoverMode === "platforms" ? <PlatformCenter profile={profile} onUseSource={(source) => { setJobForm((current) => ({ ...current, source })); setDiscoverMode(source === "猎聘" ? "liepin" : source === "BOSS 直聘" ? "boss" : source === "51job" ? "51job" : source === "智联招聘" ? "zhilian" : source === "LinkedIn" ? "linkedin" : "import"); }} onBack={() => navigate("home")} /> : discoverMode === "liepin" ? <LiepinSearch profile={profile} onImport={(job) => { if (!job.description?.trim()) { setNotice("猎聘详情未返回 JD 正文，请重试或手工粘贴 JD。"); return; } setJobForm((current) => ({ ...current, ...job, source: "猎聘", description: job.description ?? "" })); setDiscoverMode("import"); }} /> : discoverMode === "boss" ? <BossSearch profile={profile} onImport={(job) => { setJobForm((current) => ({ ...current, ...job, source: "BOSS 直聘", description: job.description ?? "" })); setDiscoverMode("import"); }} /> : discoverMode === "51job" ? <Job51Search profile={profile} onImport={(job) => { setJobForm((current) => ({ ...current, ...job, source: "51job", description: job.description ?? "" })); setDiscoverMode("import"); }} /> : discoverMode === "zhilian" ? <ZhilianSearch profile={profile} onImport={(job) => { setJobForm((current) => ({ ...current, ...job, source: "智联招聘", description: job.description ?? "" })); setDiscoverMode("import"); }} /> : discoverMode === "linkedin" ? <LinkedinSearch profile={profile} onImport={(job) => { setJobForm((current) => ({ ...current, ...job, source: "LinkedIn", description: job.description ?? "" })); setDiscoverMode("import"); }} /> : <JobImportForm form={jobForm} fileMessage={fileMessage} parseInfo={jobParseInfo} onFile={(file) => parseFile(file, "job")} onChange={(key, value) => setJobForm((current) => ({ ...current, [key]: value }))} onSubmit={createWorkspace} />}</> : view === "workspace" ? <CandidatePool profile={profile} jobs={jobs} selected={selectedJob} materials={materials} onSelect={setSelectedId} onView={markJobViewed} onUpdate={updateJobById} onAnalyze={runAnalysis} onInterview={generateInterview} onGenerateMaterial={generateMaterial} onGenerateCommunicationDraft={generateCommunication} onGenerateCoverLetter={generateCoverLetterMaterial} onGenerateApplicationFields={generateApplicationFieldMaterial} onSaveEditedMaterial={saveEditedMaterial} /> : view === "interview" ? <InterviewCenter jobs={jobs} selected={selectedJob} packages={interviews} sessions={mockSessions} onSelect={setSelectedId} onGenerate={generateInterview} onSaveMock={saveMockAnswer} onSaveFeedback={saveInterviewFeedback} /> : view === "upskill" ? <UpskillCenter profile={profile} jobs={jobs} selected={selectedJob} onSelect={setSelectedId} onUpdate={updateJob} /> : view === "assistant" ? <AssistantCenter profile={profile} jobs={jobs} selected={selectedJob} onSelectJob={setSelectedId} onApplyProfileUpdate={applyAssistantProfileUpdate} modelConfig={modelConfig} onOpenModelSettings={() => navigate("settings")} /> : view === "statistics" ? <StatisticsCenter jobs={jobs} /> : <SettingsPanel jobCount={jobs.length} interviewCount={interviews.length} modelConfig={modelConfig} onModelConfig={updateModelConfig} onExport={exportLocalData} onImport={importLocalData} onClear={clearLocalData} onRetryTask={retryRecordedTask} />;
+  const body = view === "home" ? <Dashboard completion={completion} completed={completed} candidateJobs={candidatePoolJobs.length} verifiedJobs={candidatePoolJobs.filter((job) => effectiveAvailability(job) === "online").length} staleJobs={staleJobs.length} dueFollowUps={interviewJobs.filter((job) => isFollowUpDue(job)).length} appliedJobs={interviewJobs.length} affectedJobs={affectedJobs.length} gaps={profileGaps} profile={profile} onProfileChange={setProfile} onProfileSave={saveColdStartProfile} onProfile={() => navigate("profile")} onJobs={() => { setDiscoverMode("import"); navigate("discover"); }} onPlatforms={() => { setDiscoverMode("platforms"); navigate("discover"); }} onOpenModelSettings={() => navigate("settings")} onReanalyze={reanalyzeAffectedJobs} onImportFiles={(files, kind) => files.forEach((file) => void parseFile(file, "resume", kind))} onPasteProfile={importPastedProfile} resumeMessage={resumeMessage} /> : view === "profile" ? <ProfileForm profile={profile} onFactStatus={updateFactStatus} onApplyFact={applyFact} onRestoreRevision={restoreProfileRevision} onSaveEvidence={saveEvidence} onDeleteEvidence={deleteEvidence} onChange={updateProfile} onStructuredChange={updateStructuredProfile} onQuickSave={saveColdStartProfile} onClearProfile={clearCandidateProfile} onBack={() => navigate("home")} onSave={saveCurrentProfile} /> : view === "discover" ? <><div className="tab-row"><button className={discoverMode === "platforms" ? "filter active" : "filter"} onClick={() => setDiscoverMode("platforms")}>招聘平台</button><button className={discoverMode === "liepin" ? "filter active" : "filter"} onClick={() => setDiscoverMode("liepin")}>猎聘搜索</button><button className={discoverMode === "boss" ? "filter active" : "filter"} onClick={() => setDiscoverMode("boss")}>BOSS 搜索</button><button className={discoverMode === "51job" ? "filter active" : "filter"} onClick={() => setDiscoverMode("51job")}>51job 搜索</button><button className={discoverMode === "zhilian" ? "filter active" : "filter"} onClick={() => setDiscoverMode("zhilian")}>智联搜索</button><button className={discoverMode === "linkedin" ? "filter active" : "filter"} onClick={() => setDiscoverMode("linkedin")}>LinkedIn 搜索</button><button className={discoverMode === "import" ? "filter active" : "filter"} onClick={() => setDiscoverMode("import")}>导入 JD</button></div>{discoverMode === "platforms" ? <PlatformCenter profile={profile} onUseSource={(source) => { setJobForm((current) => ({ ...current, source })); setDiscoverMode(source === "猎聘" ? "liepin" : source === "BOSS 直聘" ? "boss" : source === "51job" ? "51job" : source === "智联招聘" ? "zhilian" : source === "LinkedIn" ? "linkedin" : "import"); }} onBack={() => navigate("home")} /> : discoverMode === "liepin" ? <LiepinSearch profile={profile} onImport={(job) => { if (!job.description?.trim()) { setNotice("猎聘详情未返回 JD 正文，请重试或手工粘贴 JD。"); return; } beginImportedJob(job, "猎聘"); }} /> : discoverMode === "boss" ? <BossSearch profile={profile} onImport={(job) => beginImportedJob(job, "BOSS 直聘")} /> : discoverMode === "51job" ? <Job51Search profile={profile} onImport={(job) => beginImportedJob(job, "51job")} /> : discoverMode === "zhilian" ? <ZhilianSearch profile={profile} onImport={(job) => beginImportedJob(job, "智联招聘")} /> : discoverMode === "linkedin" ? <LinkedinSearch profile={profile} onImport={(job) => beginImportedJob(job, "LinkedIn")} /> : <JobImportForm form={jobForm} fileMessage={fileMessage} parseInfo={jobParseInfo} onFile={(file) => parseFile(file, "job")} onChange={(key, value) => setJobForm((current) => ({ ...current, [key]: value }))} onSubmit={createWorkspace} onDiscard={discardJobDraft} />}</> : view === "workspace" ? <CandidatePool profile={profile} jobs={candidatePoolJobs} selected={candidateSelectedJob} materials={materials} onSelect={setSelectedId} onArchive={archiveJob} onView={markJobViewed} onUpdate={(jobId, change, activity) => { updateJobById(jobId, change, activity); if (change.applicationStatus && change.applicationStatus !== "not_applied") { setSelectedId(jobId); setNotice("职位已从候选库转入面试中心，可继续记录 HR 反馈与面试进展。"); navigate("interview", true); } }} onAnalyze={runAnalysis} onInterview={generateInterview} onGenerateMaterial={generateMaterial} onGenerateCommunicationDraft={generateCommunication} onGenerateCoverLetter={generateCoverLetterMaterial} onGenerateApplicationFields={generateApplicationFieldMaterial} onSaveEditedMaterial={saveEditedMaterial} onDeleteMaterial={deleteMaterial} /> : view === "interview" ? <InterviewCenter jobs={interviewJobs} selected={interviewSelectedJob} packages={interviews} sessions={mockSessions} onSelect={setSelectedId} onArchive={archiveJob} onUpdate={(jobId, change, activity) => { updateJobById(jobId, change, activity); if (change.applicationStatus === "not_applied") { setSelectedId(jobId); setNotice("职位已移回候选库，可重新评估后再决定是否投递。"); navigate("workspace", true); } }} onGenerate={generateInterview} onSaveMock={saveMockAnswer} onSaveFeedback={saveInterviewFeedback} /> : view === "archive" ? <ArchiveCenter jobs={archivedJobs} selected={archiveSelectedJob} materials={materials} packages={interviews} sessions={mockSessions} onSelect={setSelectedId} onRestore={restoreArchivedJob} /> : view === "upskill" ? <UpskillCenter profile={profile} jobs={trackedJobs} selected={selectedJob && !selectedJob.archivedAt ? selectedJob : null} onSelect={setSelectedId} onUpdate={updateJob} /> : view === "assistant" ? <AssistantCenter profile={profile} jobs={trackedJobs} selected={selectedJob && !selectedJob.archivedAt ? selectedJob : null} onSelectJob={setSelectedId} onApplyProfileUpdate={applyAssistantProfileUpdate} modelConfig={modelConfig} onOpenModelSettings={() => navigate("settings")} /> : view === "statistics" ? <StatisticsCenter jobs={trackedJobs} /> : <SettingsPanel jobCount={jobs.length} interviewCount={interviews.length} modelConfig={modelConfig} onModelConfig={updateModelConfig} onExport={exportLocalData} onImport={importLocalData} onClear={clearLocalData} onRetryTask={retryRecordedTask} />;
+
   return <AppShell view={view} notice={notice} onNavigate={navigate}>{body}</AppShell>;
 }

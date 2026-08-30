@@ -73,17 +73,14 @@ async function search(flags) {
   const cityCode = String(flags.city || flags["city-code"] || "050020").replace(/\D/g, "") || "050020";
   const salaryCode = String(flags["salary-code"] || "").replace(/\D/g, "");
   const limit = Math.min(Math.max(Number(flags.limit) || 10, 1), 20);
+  const pageNumber = Math.max(Number(flags.page) || 1, 1);
   if (!query) throw Object.assign(new Error("Search requires -q <keywords>"), { code: "INVALID_QUERY" });
 
   const { context } = await connect();
-  let page = await getPage(context);
-  let ownsPage = false;
+  let page = await context.newPage();
+  let ownsPage = true;
   try {
-    if (!page) {
-      page = await context.newPage();
-      ownsPage = true;
-    }
-    const params = new URLSearchParams({ city: cityCode, dq: cityCode, currentPage: "0", pageSize: "40", key: query });
+    const params = new URLSearchParams({ city: cityCode, dq: cityCode, currentPage: String(pageNumber - 1), pageSize: String(limit), key: query });
     if (salaryCode) params.set("salaryCode", salaryCode);
     await page.goto(`https://www.liepin.com/zhaopin/?${params}`, { waitUntil: "domcontentloaded", timeout: 20_000 }).catch(() => {});
     await page.waitForSelector('a[href*="/job/"], a[href*="/a/"]', { timeout: 12_000 }).catch(() => {});
@@ -123,7 +120,7 @@ async function search(flags) {
       });
     }
 
-    return { results, meta: { count: results.length, page_url: page.url(), source: "visible-page", auth: false, cookies_read: false } };
+    return { results, meta: { count: results.length, page: pageNumber, hasNext: results.length === limit, page_url: page.url(), source: "visible-page", auth: false, cookies_read: false } };
   } finally {
     if (page && ownsPage) await page.close().catch(() => {});
   }
@@ -168,7 +165,10 @@ async function detail(rawUrl) {
         recoveryAction: "\u672a\u80fd\u8bfb\u53d6\u5b8c\u6574 JD\u3002\u8bf7\u786e\u8ba4\u804c\u4f4d\u9875\u5df2\u5b8c\u6574\u52a0\u8f7d\uff0c\u6216\u590d\u5236/\u4e0a\u4f20 JD \u540e\u7ee7\u7eed\u5206\u6790\u3002",
       });
     }
-    return { title, description, url: page.url(), cookies_read: false };
+    const resolvedUrl = isLiepinUrl(page.url()) && jobId(page.url()) === targetId
+      ? page.url()
+      : rawUrl;
+    return { title, description, url: resolvedUrl, cookies_read: false };
   } finally {
     if (page && ownsPage) await page.close().catch(() => {});
   }

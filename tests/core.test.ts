@@ -2,17 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { analyzeJob, applyModelFallbackSafetyCap, createAnalysisSnapshot, determineAnalysisReason, getInterviewPreflight, jobsNeedingReanalysis } from "../src/lib/analysis";
 import { extractCandidateFacts, mergeCandidateFacts } from "../src/lib/candidate-facts";
-import { createJob, createProfileRevision, createTaskRun, effectiveAvailability, emptyProfile, getFollowUpRecommendation, isFollowUpDue, JobWorkspace, recoverStaleTaskRuns, transitionTaskRun, withJobViewedAt } from "../src/lib/domain";
+import { applicationStatusGroup, applicationStatusLabel, convertLegacyMatchScore, createJob, createProfileRevision, createTaskRun, effectiveAvailability, emptyProfile, getFollowUpRecommendation, isFollowUpDue, JobWorkspace, matchScoreMax, matchScoreThresholds, recoverStaleTaskRuns, transitionTaskRun, withJobViewedAt } from "../src/lib/domain";
 import { generateInterviewPackage } from "../src/lib/interview";
-import { generateCommunicationDraft, generateCvOutline, isSafeMaterialForExport } from "../src/lib/materials";
+import { generateCommunicationDraft, generateCoverLetter, generateCvOutline, isSafeMaterialForExport } from "../src/lib/materials";
 import { evaluateMockAnswer, reviewAnswer } from "../src/lib/mock-interview";
 import { createBackup, parseBackup } from "../src/lib/storage";
 import { buildCalibrationSuggestions, buildConversionInsights, buildJobComparison, buildKeywordInsights, findSimilarJobs, rankJobsForReview } from "../src/lib/job-insights";
 import { hasUsableDocumentText, normalizeDocumentText } from "../src/lib/document-text";
 import { answerAssistant } from "../src/lib/assistant";
 import { parseAssistantReply } from "../src/app/api/ai/assistant/route";
-import { extractResponseText, modelListUrl, parseJsonText } from "../src/lib/ai-json";
-import { isAllowedModelBaseUrl, isSessionModelConfigured, isValidModelBaseUrl, modelProviders } from "../src/lib/ai-session";
+import { extractResponseText, modelListUrl, modelRequestError, parseJsonText } from "../src/lib/ai-json";
+import { isAllowedModelBaseUrl, isLoopbackModelUrl, isSessionModelConfigured, isValidModelBaseUrl, modelProviders } from "../src/lib/ai-session";
 import { isLocalApiRequest, isLoopbackHost } from "../src/lib/local-request";
 import { validateProxy } from "../src/lib/linkedin-proxy";
 import { diffJobSourceVersions, summarizeJobVersionDiff } from "../src/lib/job-version-diff";
@@ -23,13 +23,16 @@ import { classifyHRMessage } from "../src/lib/hr-message";
 import { portalRecovery } from "../src/lib/portal-recovery";
 import { normalizePortalDiagnosticCode } from "../src/lib/portal-diagnostics";
 import { portalSessionResponse } from "../src/lib/portal-session";
-import { confirmedAvailability, confirmedProfileContext, profileCompletionGapItems } from "../src/lib/profile-context";
+import { confirmedAvailability, confirmedProfileContext, profileCompletionGapItems, resolveOnboardingTarget } from "../src/lib/profile-context";
 import { extractResumeStructure, normalizeResumeStructure, resumeStructureQualityWarnings, selectPreferredResumeStructure, workHistoryQualityIssues } from "../src/lib/resume-structure";
 import { runSequentialPortalSearch } from "../src/lib/portal-orchestrator";
 import { createSearchPlan, liepinSalaryCode, portalCityCode } from "../src/lib/search-strategy";
 import { buildUpskillPlan } from "../src/lib/upskill";
 import { applyOnboardingPatch, onboardingPatchEntries } from "../src/lib/onboarding-patch";
+import { buildStarDraftsFromEvidence } from "../src/lib/star-drafts";
 import { neutralizeEmploymentStatusInference, validateJobAnalysisResult } from "../src/app/api/ai/job-analysis/route";
+import { retainVerifiedPortalAccess } from "../src/lib/portal-session-retention";
+import { queryCompanyIntegrity } from "../src/lib/tianyancha-mcp";
 
 const profile = { ...emptyProfile, name: "测试用户", city: "广州", targetRoles: "AI 产品经理", salary: "20K", education: "普通本科，计算机科学与技术", experience: "2023-01 至今负责内容产品项目交付，协调研发和运营。", strengths: "AI 视频生产、需求访谈、跨部门协调、方案汇报", constraints: "广州、双休、不长期驻场" };
 const job = createJob({ title: "AI 产品经理", company: "测试公司", source: "手工 JD", sourceUrl: "", location: "广州", salary: "20-30K", workMode: "双休", description: "负责 AI 产品需求调研、跨部门协同和项目交付。要求熟悉大模型、产品规划和数据分析，广州办公。" });
@@ -58,6 +61,7 @@ test("LLM onboarding patch separates identity, cities, roles and preferences bef
     name: "林先生",
     city: "广州、佛山",
     targetRoles: "网络安全经理、网络安全项目经理、AI 产品经理、AI 项目经理",
+    education: "广东工业大学本科，计算机科学与技术",
     salary: "26-40K",
     skills: ["网络安全管理", "项目管理"],
     dealBreakers: ["长期驻场", "单休"],
@@ -65,13 +69,14 @@ test("LLM onboarding patch separates identity, cities, roles and preferences bef
   assert.equal(next.name, "林先生");
   assert.equal(next.city, "广州、佛山");
   assert.equal(next.targetRoles, "网络安全经理、网络安全项目经理、AI 产品经理、AI 项目经理");
+  assert.equal(next.education, "广东工业大学本科，计算机科学与技术");
   assert.equal(next.salary, "26-40K");
   assert.deepEqual(next.searchConfig.idealLocations, ["广州", "佛山"]);
   assert.deepEqual(next.searchConfig.roleKeywords, ["网络安全经理", "网络安全项目经理", "AI 产品经理", "AI 项目经理"]);
   assert.deepEqual(next.skills.map((item) => item.name), ["网络安全管理", "项目管理"]);
   assert.ok(next.skills.every((item) => item.status === "confirmed"));
   assert.deepEqual(next.preferences.dealBreakers, ["长期驻场", "单休"]);
-  assert.deepEqual(onboardingPatchEntries({ name: next.name, city: next.city, targetRoles: next.targetRoles }).map(([label]) => label), ["称呼", "目标城市", "目标岗位"]);
+  assert.deepEqual(onboardingPatchEntries({ name: next.name, city: next.city, targetRoles: next.targetRoles, education: next.education }).map(([label]) => label), ["称呼", "目标城市", "目标岗位", "学历概述"]);
 });
 
 test("HR message classification returns missing details and editable drafts", () => {
@@ -340,6 +345,71 @@ test("pending imported resume records take priority in the onboarding flow", () 
   assert.equal(gaps[0]?.id, "review_import");
 });
 
+test("application statuses expose clear labels and stable filter groups", () => {
+  assert.equal(applicationStatusLabel("contacting"), "HR 反馈 / 沟通中");
+  assert.equal(applicationStatusLabel("no_response"), "未反馈");
+  assert.equal(applicationStatusGroup("interview_scheduled"), "interview_scheduled");
+  assert.equal(applicationStatusGroup("offer"), "completed");
+  assert.equal(applicationStatusGroup("withdrawn"), "completed");
+});
+
+test("legacy 95-point scores convert to the 100-point scale", () => {
+  assert.equal(convertLegacyMatchScore(95), 100);
+  assert.equal(convertLegacyMatchScore(76), 80);
+  assert.equal(convertLegacyMatchScore(0), 0);
+});
+
+test("100-point score bands preserve the former 95-point proportions", () => {
+  assert.deepEqual(matchScoreThresholds, { high: 74, medium: 58 });
+  assert.equal(convertLegacyMatchScore(70), matchScoreThresholds.high);
+  assert.equal(convertLegacyMatchScore(55), matchScoreThresholds.medium);
+});
+
+test("onboarding never returns to identity when a stale target has already been completed", () => {
+  const next = { ...emptyProfile, name: "测试用户", city: "广州", targetRoles: "产品经理", onboarding: { ...emptyProfile.onboarding, currentTarget: "identity" } };
+  assert.equal(resolveOnboardingTarget(next, next.onboarding.currentTarget), "education");
+});
+
+test("onboarding enters a completed state instead of falling back to identity", () => {
+  const completeBySkipping = {
+    ...emptyProfile,
+    onboarding: {
+      ...emptyProfile.onboarding,
+      currentTarget: "identity",
+      skippedTargets: ["identity", "review_import", "target_roles", "education", "experience", "skills", "transition_motivation", "departure_reason", "salary", "availability", "constraints", "references"],
+    },
+  };
+  assert.equal(resolveOnboardingTarget(completeBySkipping, completeBySkipping.onboarding.currentTarget), undefined);
+});
+
+test("onboarding keeps education and core ability summaries aligned with dashboard completion", () => {
+  const partial = { ...emptyProfile, name: "测试用户", city: "广州", targetRoles: "产品经理", salary: "20K", experience: "负责项目交付", constraints: "双休", onboarding: { ...emptyProfile.onboarding, skippedTargets: ["transition_motivation", "departure_reason", "availability", "references"] }, educations: [{ id: "education_1", institution: "示例大学", degree: "本科", major: "计算机", startDate: "", endDate: "", details: "", source: "user" as const, status: "confirmed" as const }], skills: [{ id: "skill_1", name: "需求分析", category: "product" as const, level: "熟练", evidence: "项目实践", status: "confirmed" as const }] };
+  assert.deepEqual(profileCompletionGapItems(partial).map((item) => item.id), ["education", "skills"]);
+});
+
+test("STAR drafts reuse saved project evidence without inventing missing facts", () => {
+  const evidence = [{ id: "evidence_1", title: "安全建设项目", context: "客户需要完成安全建设", role: "负责项目交付", actions: "制定计划并协调交付", results: "", metrics: "周期缩短 20%", source: "user" as const, status: "needs_confirmation" as const, createdAt: "2026-01-01", updatedAt: "2026-01-01" }];
+  const drafts = buildStarDraftsFromEvidence(evidence, []);
+  assert.equal(drafts.length, 1);
+  assert.equal(drafts[0].situation, "客户需要完成安全建设");
+  assert.equal(drafts[0].result, "周期缩短 20%");
+  assert.equal(drafts[0].status, "needs_confirmation");
+  assert.deepEqual(drafts[0].linkedEvidenceIds, ["evidence_1"]);
+  assert.equal(buildStarDraftsFromEvidence(evidence, drafts).length, 0);
+  assert.equal(buildStarDraftsFromEvidence(evidence, [{ ...drafts[0], id: "manual_same_title", linkedEvidenceIds: [] }]).length, 0);
+});
+
+test("deferred onboarding gaps remain recoverable instead of being marked complete", () => {
+  const deferred = {
+    ...emptyProfile,
+    onboarding: { ...emptyProfile.onboarding, skippedTargets: ["identity"] },
+  };
+  assert.equal(profileCompletionGapItems(deferred).some((item) => item.id === "identity"), false);
+  assert.equal(profileCompletionGapItems(deferred, { includeSkipped: true }).some((item) => item.id === "identity"), true);
+  assert.equal(resolveOnboardingTarget(deferred), "target_roles");
+  assert.equal(resolveOnboardingTarget(deferred, undefined, { includeSkipped: true }), "identity");
+});
+
 test("confirmed profile context includes confirmed structured records only", () => {
   const context = confirmedProfileContext({
     ...profile,
@@ -387,7 +457,7 @@ test("profile revisions snapshot all candidate data except revision history", ()
 
 test("analysis and preflight preserve explainable workflow", () => {
   const result = analyzeJob(job, profile);
-  assert.ok(result.score >= 0 && result.score <= 95);
+  assert.ok(result.score >= 0 && result.score <= matchScoreMax);
   assert.ok(result.evidence.length > 0);
   assert.ok(getInterviewPreflight(job, profile).length > 0);
 });
@@ -412,7 +482,7 @@ test("model failure fallback cannot over-score an AI product job without confirm
     targetRoles: "AI 产品经理",
     workHistory: [{ id: "security_work", company: "安全公司", title: "高级项目经理", startDate: "2020-01", endDate: "", location: "广州", responsibilities: "网络安全项目交付与团队协调", achievements: "", tools: "", source: "user" as const, status: "confirmed" as const }],
   };
-  const optimistic = { ...analyzeJob(job, confirmedProfile), score: 95, gaps: [] };
+  const optimistic = { ...analyzeJob(job, confirmedProfile), score: 100, gaps: [] };
   const guarded = applyModelFallbackSafetyCap(job, confirmedProfile, optimistic);
   const snapshot = createAnalysisSnapshot(job, confirmedProfile, undefined, optimistic, { executionPath: "model_fallback", fallbackReason: "模型服务超时" });
   assert.equal(guarded.score, 45);
@@ -456,6 +526,22 @@ test("job source versions retain field-level import provenance", () => {
   const imported = createJob({ title: "AI 产品经理", company: "示例公司", source: "手工 JD", sourceUrl: "", location: "广州", salary: "20K", workMode: "双休", description: "负责 AI 产品规划", fieldEvidence: [{ field: "title", value: "AI 产品经理", source: "parsed", confidence: "medium", excerpt: "职位：AI 产品经理" }] });
   assert.equal(imported.sourceVersions[0].fieldEvidence[0].source, "parsed");
   assert.equal(imported.sourceVersions[0].fieldEvidence[0].excerpt, "职位：AI 产品经理");
+});
+
+test("Tianyancha MCP is optional and never blocks company analysis", async () => {
+  const originalUrl = process.env.TYC_MCP_URL;
+  const originalKey = process.env.TYC_MCP_API_KEY;
+  delete process.env.TYC_MCP_URL;
+  delete process.env.TYC_MCP_API_KEY;
+  try {
+    const report = await queryCompanyIntegrity("示例科技有限公司");
+    assert.equal(report.status, "not_configured");
+    assert.equal(report.riskLevel, "unknown");
+    assert.match(report.summary, /不受影响/);
+  } finally {
+    if (originalUrl === undefined) delete process.env.TYC_MCP_URL; else process.env.TYC_MCP_URL = originalUrl;
+    if (originalKey === undefined) delete process.env.TYC_MCP_API_KEY; else process.env.TYC_MCP_API_KEY = originalKey;
+  }
 });
 
 test("AI and local analysis paths share the six structured JD fields and evidence contract", () => {
@@ -551,6 +637,23 @@ test("confirmed project evidence is reusable without promoting unconfirmed facts
   assert.match(material.sections.flatMap((section) => section.points).join("\n"), /智能问答项目/);
   assert.doesNotMatch(material.sections.flatMap((section) => section.points).join("\n"), /未确认案例/);
   assert.match(interview.questions.find((question) => question.id === "business-project")!.evidenceHint, /智能问答项目/);
+  assert.equal(interview.questions.find((question) => question.id === "business-project")!.suggestedAnswer, undefined);
+});
+
+test("model interview suggested answers are retained as model output", () => {
+  const interview = generateInterviewPackage(job, profile, 1, [{
+    id: "model_1",
+    category: "业务",
+    kind: "high_frequency",
+    question: "请介绍一次跨团队协作。",
+    framework: "用 STAR 结构回答。",
+    evidenceHint: "已确认的项目交付经历",
+    riskHint: "不要编造。",
+    suggestedAnswer: "我会结合已确认的项目交付经历，先说明个人职责，再说明具体协作动作和可核验的结果；没有记录的数字会在面试前补充确认。",
+  }]);
+  const answer = interview.questions[0].suggestedAnswer ?? "";
+  assert.match(answer, /已确认的项目交付经历/);
+  assert.equal(interview.questions[0].suggestedAnswerSource, "model");
 });
 
 test("job-scoped evidence selection favors confirmed evidence relevant to the JD", () => {
@@ -569,10 +672,34 @@ test("job-scoped evidence selection favors confirmed evidence relevant to the JD
 test("material optimization remains job-scoped and keeps review warnings", () => {
   const material = generateCvOutline(job, profile, 2, { sections: [{ heading: "针对职位的证据", points: ["已确认的跨部门协调与项目交付经历"] }], warnings: ["请补充可核验的项目结果数字"] });
   assert.equal(material.jobId, job.id);
-  assert.equal(material.sections[0].heading, "个人信息与目标");
-  assert.ok(material.warnings.some((warning) => warning.includes("模型建议仅用于检查表达方向")));
+  assert.equal(material.sections[0].heading, "针对职位的证据");
+  assert.ok(material.warnings.some((warning) => warning.includes("模型已结合当前 JD 生成定向版本")));
   assert.ok(material.warnings.some((warning) => warning.includes("项目结果")));
   assert.equal(isSafeMaterialForExport(material), true);
+});
+
+test("model material output is retained as a job-targeted CV instead of being overwritten by fallback sections", () => {
+  const material = generateCvOutline(job, profile, 2, {
+    sections: [
+      { heading: "岗位匹配摘要", points: ["围绕该岗位的项目交付与跨部门协作经验"] },
+      { heading: "需要核对", points: ["确认具体项目结果后再补充数字"] },
+    ],
+    warnings: [],
+    optimizationNotes: [{ before: "原简历按时间罗列经历", after: "优先突出与 JD 交付职责直接相关的经历", reason: "对应岗位核心职责", evidence: "已确认项目交付经历" }],
+  });
+  assert.equal(material.sections[0].heading, "岗位匹配摘要");
+  assert.equal(material.optimizationNotes?.[0].after, "优先突出与 JD 交付职责直接相关的经历");
+  assert.match(material.title, /岗位级 CV/);
+});
+
+test("optimized cover letter keeps the model's job-specific content", () => {
+  const material = generateCoverLetter(job, profile, 1, {
+    sections: [{ heading: "求职信", points: ["针对该岗位的核心职责，说明已确认的项目交付经验。"] }, { heading: "发送前核对", points: ["确认联系人和岗位名称"] }],
+    warnings: [],
+    optimizationNotes: [],
+  });
+  assert.equal(material.type, "cover_letter");
+  assert.equal(material.sections[0].points[0], "针对该岗位的核心职责，说明已确认的项目交付经验。");
 });
 
 test("legacy CV material without evidence safety marker cannot be exported", () => {
@@ -598,9 +725,14 @@ test("session model requires a valid endpoint, model and key", () => {
   assert.equal(isValidModelBaseUrl("not-a-url"), false);
   assert.equal(isAllowedModelBaseUrl("deepseek", "https://api.deepseek.com"), true);
   assert.equal(isAllowedModelBaseUrl("deepseek", "https://internal.example/v1"), false);
+  assert.equal(isAllowedModelBaseUrl("custom", "https://api.example.com/v1"), true);
   assert.equal(isAllowedModelBaseUrl("custom", "http://127.0.0.1:11434/v1"), false);
+  assert.equal(isAllowedModelBaseUrl("custom", "https://192.168.1.1/v1"), false);
+  assert.equal(isAllowedModelBaseUrl("local", "http://127.0.0.1:11434/v1"), true);
+  assert.equal(isAllowedModelBaseUrl("local", "https://api.example.com/v1"), false);
+  assert.equal(isLoopbackModelUrl("http://localhost:1234/v1"), true);
   assert.equal(isSessionModelConfigured({ enabled: true, provider: "deepseek", baseUrl: "https://api.deepseek.com", model: "deepseek-v4-flash", apiKey: "key" }), true);
-  assert.equal(isSessionModelConfigured({ enabled: true, provider: "custom", baseUrl: "https://api.example.com/v1", model: "example-chat", apiKey: "key" }), false);
+  assert.equal(isSessionModelConfigured({ enabled: true, provider: "custom", baseUrl: "https://api.example.com/v1", model: "example-chat", apiKey: "key" }), true);
   assert.equal(isSessionModelConfigured({ enabled: true, provider: "custom", baseUrl: "", model: "example-chat", apiKey: "key" }), false);
 });
 
@@ -614,16 +746,27 @@ test("local API guard and LinkedIn proxy validation stay loopback-only by defaul
   assert.throws(() => validateProxy("https://proxy.example.com:7897"));
 });
 
-test("model settings expose the same nine provider presets as the reference workflow", () => {
-  assert.equal(modelProviders.length, 9);
+test("model settings expose official providers plus compatible remote and local endpoints", () => {
+  assert.equal(modelProviders.length, 11);
   assert.ok(modelProviders.some((provider) => provider.id === "anthropic" && provider.protocol === "anthropic"));
   assert.ok(modelProviders.some((provider) => provider.id === "qwen"));
   assert.ok(modelProviders.some((provider) => provider.id === "custom"));
+  assert.ok(modelProviders.some((provider) => provider.id === "openrouter"));
+  assert.ok(modelProviders.some((provider) => provider.id === "local"));
 });
 
 test("model response reader supports OpenAI-compatible chat completions", () => {
   assert.equal(extractResponseText({ choices: [{ message: { content: "OK" } }] }), "OK");
   assert.equal(extractResponseText({ choices: [{ message: { content: [{ text: "A" }, { text: "B" }] } }] }), "A\nB");
+});
+
+test("model errors translate rate limits and non-JSON responses into safe user messages", () => {
+  const limited = modelRequestError(new Error("upstream_rate_limited"));
+  assert.equal(limited.code, "upstream_rate_limited");
+  assert.match(limited.message, /请求过于频繁/);
+  const invalid = modelRequestError(new Error("upstream_non_json_response"));
+  assert.equal(invalid.code, "upstream_non_json_response");
+  assert.ok(!invalid.message.includes("Unexpected token"));
 });
 
 test("model discovery uses the provider models endpoint", () => {
@@ -676,6 +819,13 @@ test("portal session status keeps missing pages blocked without calling them log
   assert.equal(status.canSearch, false);
   assert.equal(status.configured, false);
   assert.equal(status.authState, "page_missing");
+});
+
+test("verified portal access survives same-day inconclusive status checks but not explicit logout signals", () => {
+  const verifiedAt = "2026-08-25T02:00:00.000Z";
+  const now = new Date("2026-08-25T10:00:00.000Z");
+  assert.equal(retainVerifiedPortalAccess(verifiedAt, { authState: "auth_unknown", diagnosticCode: "SESSION_NOT_VERIFIABLE", canSearch: false }, now), true);
+  assert.equal(retainVerifiedPortalAccess(verifiedAt, { authState: "login_required", diagnosticCode: "LOGIN_REQUIRED", canSearch: false }, now), false);
 });
 
 test("mock feedback does not fabricate candidate facts", () => {
@@ -806,7 +956,7 @@ test("calibration suggestions remain explainable and never mutate jobs", () => {
 test("conversion insights segment real outcomes by platform, role and match band", () => {
   const insights = buildConversionInsights([{ ...job, source: "BOSS", score: 75, applicationStatus: "interviewing" }, { ...job, id: "job_2", source: "BOSS", score: 75, applicationStatus: "applied" }]);
   assert.ok(insights.some((item) => item.dimension === "platform" && item.label === "BOSS"));
-  assert.ok(insights.some((item) => item.dimension === "match" && item.label.includes("70")));
+  assert.ok(insights.some((item) => item.dimension === "match" && item.label.includes(String(matchScoreThresholds.high))));
 });
 
 test("candidate ranking favors high-priority online jobs", () => {

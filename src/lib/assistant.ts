@@ -1,5 +1,5 @@
 import { analyzeJob, getInterviewPreflight } from "./analysis";
-import { CandidateProfile, CandidateFactField, JobWorkspace } from "./domain";
+import { CandidateProfile, CandidateFactField, JobWorkspace, matchScoreMax } from "./domain";
 
 export type AssistantReply = {
   status?: "normal" | "insufficient_info" | "blocked" | "system_error";
@@ -50,7 +50,7 @@ export function answerAssistant(input: string, profile: CandidateProfile, job: J
     const analysis = analyzeJob(job, profile);
     const preflight = getInterviewPreflight(job, profile);
     const attention = preflight.filter((item) => item.state !== "pass").map((item) => item.label);
-    return { title: `${job.title} 的下一步建议`, answer: `当前匹配参考分为 ${analysis.score}/95。${analysis.redFlags.length ? `需要优先确认：${analysis.redFlags[0]}。` : "暂未发现明确红线，但仍建议核对工作制与职责边界。"}${attention.length ? `进入新一轮面试准备前，建议先补齐：${attention.join("、")}。` : "资料完整度可支持继续准备。"}`, suggestions: ["查看原始 JD 与证据对照", "必要时纠正匹配结论并重新评分", "确认职位仍在线后生成面试准备"] };
+    return { title: `${job.title} 的下一步建议`, answer: `当前匹配参考分为 ${analysis.score}/${matchScoreMax}。${analysis.redFlags.length ? `需要优先确认：${analysis.redFlags[0]}。` : "暂未发现明确红线，但仍建议核对工作制与职责边界。"}${attention.length ? `进入新一轮面试准备前，建议先补齐：${attention.join("、")}。` : "资料完整度可支持继续准备。"}`, suggestions: ["查看原始 JD 与证据对照", "必要时纠正匹配结论并重新评分", "确认职位仍在线后生成面试准备"] };
   }
 
   if (/(面试|回答|hr|业务面|终面|准备)/i.test(question)) return { title: "面试准备怎么用", answer: "高频问题用于提前组织真实证据；模拟面试用于训练临场表达，两者共用同一职位的准备包但不混用答案。收到面试反馈后先记录确认事实，再生成新的准备版本。", suggestions: ["先补充项目结果数字和职责边界", "区分 HR、业务、专业和终面问题", "导出准备材料前逐条核对事实"] };

@@ -1,4 +1,5 @@
 import { spawn } from "child_process";
+import { chromium } from "playwright";
 import { existsSync, mkdirSync, rmSync } from "fs";
 import { homedir } from "os";
 import path from "path";
@@ -24,6 +25,34 @@ function isLoopbackCdpUrl(value: string) {
 
 const configuredCdpUrl = process.env.PORTAL_CDP_URL || process.env.BOSS_CDP_URL;
 const cdpUrl = configuredCdpUrl && isLoopbackCdpUrl(configuredCdpUrl) ? configuredCdpUrl.replace(/\/+$/, "") : `http://127.0.0.1:${port}`;
+
+export function portalBrowserCdpUrl() {
+  return cdpUrl;
+}
+
+const portalHosts: Record<BrowserPortal, RegExp> = {
+  boss: /(^|\.)zhipin\.com$/i,
+  liepin: /(^|\.)liepin\.com$/i,
+  "51job": /(^|\.)51job\.com$/i,
+  zhilian: /(^|\.)zhaopin\.com$/i,
+};
+
+export async function openPortalUrl(portal: BrowserPortal, value: string) {
+  let url: URL;
+  try { url = new URL(value); } catch { return { opened: false, code: "INVALID_PORTAL_URL", message: "职位链接无效。" }; }
+  if (!(url.protocol === "http:" || url.protocol === "https:") || url.username || url.password || !portalHosts[portal].test(url.hostname)) return { opened: false, code: "INVALID_PORTAL_URL", message: "职位链接不属于对应招聘网站。" };
+  const browser = await ensurePortalBrowser(portal);
+  if (!browser.ready) return { opened: false, code: "BROWSER_UNAVAILABLE", message: "专用 Chrome 当前不可用，请先打开专用 Chrome。" };
+  try {
+    const connected = await chromium.connectOverCDP(cdpUrl);
+    const context = connected.contexts()[0];
+    if (!context) return { opened: false, code: "BROWSER_CONTEXT_MISSING", message: "专用 Chrome 没有可用浏览器会话。" };
+    const page = context.pages().find((candidate) => { try { return portalHosts[portal].test(new URL(candidate.url()).hostname); } catch { return false; } }) || await context.newPage();
+    await page.goto(url.toString(), { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => undefined);
+    await page.bringToFront().catch(() => undefined);
+    return { opened: true, code: null, message: "已在专用 Chrome 打开职位页面。" };
+  } catch { return { opened: false, code: "PORTAL_PAGE_OPEN_FAILED", message: "无法在专用 Chrome 打开职位页面，请稍后重试。" }; }
+}
 const chromeCandidates = [
   path.join(process.env.ProgramFiles || "C:\\Program Files", "Google", "Chrome", "Application", "chrome.exe"),
   path.join(process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "Google", "Chrome", "Application", "chrome.exe"),

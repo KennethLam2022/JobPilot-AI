@@ -18,19 +18,19 @@ export function normalizeOnboardingPatch(value: unknown): OnboardingProfilePatch
     ? { name: text(referenceSource.name), title: text(referenceSource.title), organization: text(referenceSource.organization), relationship: text(referenceSource.relationship), contact: text(referenceSource.contact), note: text(referenceSource.note) }
     : undefined;
   return {
-    name: text(source.name), city: text(source.city), targetRoles: text(source.targetRoles), experience: text(source.experience), strengths: text(source.strengths), skills,
+    name: text(source.name), city: text(source.city), targetRoles: text(source.targetRoles), education: text(source.education), experience: text(source.experience), strengths: text(source.strengths), skills,
     salary: text(source.salary), availability: text(source.availability), constraints: text(source.constraints), dealBreakers,
     transitionMotivation: text(source.transitionMotivation), departureReason: text(source.departureReason), reference,
   };
 }
 
 export function hasOnboardingPatch(value: OnboardingProfilePatch) {
-  return Boolean(value.name || value.city || value.targetRoles || value.experience || value.strengths || value.skills?.length || value.salary || value.availability || value.constraints || value.dealBreakers?.length || value.transitionMotivation || value.departureReason || value.reference?.name);
+  return Boolean(value.name || value.city || value.targetRoles || value.education || value.experience || value.strengths || value.skills?.length || value.salary || value.availability || value.constraints || value.dealBreakers?.length || value.transitionMotivation || value.departureReason || value.reference?.name);
 }
 
 export function onboardingPatchEntries(value: OnboardingProfilePatch) {
   return [
-    ["称呼", value.name], ["目标城市", value.city], ["目标岗位", value.targetRoles], ["工作/项目经历", value.experience], ["核心能力", value.strengths],
+    ["称呼", value.name], ["目标城市", value.city], ["目标岗位", value.targetRoles], ["学历概述", value.education], ["工作/项目经历", value.experience], ["核心能力", value.strengths],
     ["技能", value.skills?.join("、")], ["薪资期望", value.salary], ["到岗时间", value.availability], ["工作条件", value.constraints],
     ["硬性排除", value.dealBreakers?.join("、")], ["转型/求职动机", value.transitionMotivation], ["离职/求职原因", value.departureReason],
     ["推荐人", value.reference?.name ? [value.reference.name, value.reference.title, value.reference.organization].filter(Boolean).join(" · ") : ""],
@@ -50,6 +50,7 @@ export function applyOnboardingPatch(profile: CandidateProfile, patch: Onboardin
     name: normalized.name || profile.name,
     city: normalized.city || profile.city,
     targetRoles: normalized.targetRoles || profile.targetRoles,
+    education: normalized.education || profile.education,
     experience: normalized.experience || profile.experience,
     strengths: normalized.strengths || profile.strengths,
     salary: normalized.salary || profile.salary,

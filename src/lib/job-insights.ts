@@ -1,4 +1,4 @@
-import { effectiveAvailability, JobWorkspace } from "./domain";
+import { effectiveAvailability, JobWorkspace, matchScoreMax, matchScoreThresholds } from "./domain";
 
 const trackedKeywords = ["AI", "人工智能", "大模型", "RAG", "产品", "项目", "安全", "数据", "算法", "Python", "Golang", "Java", "运营", "新媒体", "增长", "需求", "交付", "跨部门", "机器学习", "NLP", "模型"];
 
@@ -45,7 +45,7 @@ function conversionRecommendation(applied: number, interviews: number, offers: n
 }
 
 export function buildConversionInsights(jobs: JobWorkspace[]): ConversionInsight[] {
-  const groups: Array<[ConversionInsight["dimension"], (job: JobWorkspace) => string]> = [["platform", (job) => job.source || "未标注来源"], ["role", (job) => job.title || "未标注职位"], ["match", (job) => (job.score ?? 0) >= 70 ? "高匹配（70+）" : (job.score ?? 0) >= 55 ? "中匹配（55-69）" : "低匹配（<55）"]];
+  const groups: Array<[ConversionInsight["dimension"], (job: JobWorkspace) => string]> = [["platform", (job) => job.source || "未标注来源"], ["role", (job) => job.title || "未标注职位"], ["match", (job) => (job.score ?? 0) >= matchScoreThresholds.high ? `高匹配（${matchScoreThresholds.high}+）` : (job.score ?? 0) >= matchScoreThresholds.medium ? `中匹配（${matchScoreThresholds.medium}-${matchScoreThresholds.high - 1}）` : `低匹配（<${matchScoreThresholds.medium}）`]];
   return groups.flatMap(([dimension, resolve]) => Object.entries(jobs.reduce<Record<string, JobWorkspace[]>>((result, job) => { const label = resolve(job); (result[label] ??= []).push(job); return result; }, {})).map(([label, items]) => {
     const applied = items.filter((item) => item.applicationStatus !== "not_applied").length;
     const interviews = items.filter((item) => item.applicationStatus === "interviewing" || item.applicationStatus === "interview_scheduled" || item.applicationEvents.some((event) => !event.isSimulation && event.outcome === "interview")).length;
@@ -78,7 +78,7 @@ export function rankJobsForReview(jobs: JobWorkspace[], now = Date.now()): JobWo
   const availabilityWeight = { online: 30, unknown: 18, stale: 8, offline: 0 } as const;
   const score = (job: JobWorkspace) => {
     const freshness = Math.max(0, 10 - Math.floor((now - Date.parse(job.updatedAt || job.capturedAt)) / (24 * 60 * 60 * 1000)));
-    return priorityWeight[job.priority] + availabilityWeight[effectiveAvailability(job, now)] + Math.min(job.score ?? 0, 95) / 5 + freshness;
+    return priorityWeight[job.priority] + availabilityWeight[effectiveAvailability(job, now)] + Math.min(job.score ?? 0, matchScoreMax) / 5 + freshness;
   };
   return [...jobs].sort((left, right) => score(right) - score(left) || Date.parse(right.capturedAt) - Date.parse(left.capturedAt));
 }
@@ -95,8 +95,8 @@ export function buildJobComparison(jobs: JobWorkspace[], now = Date.now()): JobC
     const conclusion = availability === "offline" ? "已下线，保留历史但不建议继续投入"
       : availability === "stale" ? "需要先复核职位状态"
       : job.redFlags.length ? `需先确认：${job.redFlags[0]}`
-      : (job.score ?? 0) >= 70 ? "可优先推进"
-      : (job.score ?? 0) >= 55 ? "可作为备选，先补齐或确认要求"
+      : (job.score ?? 0) >= matchScoreThresholds.high ? "可优先推进"
+      : (job.score ?? 0) >= matchScoreThresholds.medium ? "可作为备选，先补齐或确认要求"
       : "存在明显缺口，建议谨慎投入";
     return { job, availability, conclusion };
   }).sort((left, right) => (right.job.score ?? -1) - (left.job.score ?? -1) || left.job.title.localeCompare(right.job.title, "zh-CN"));

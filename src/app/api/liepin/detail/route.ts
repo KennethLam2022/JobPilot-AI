@@ -9,6 +9,10 @@ export const runtime = "nodejs";
 const execFileAsync = promisify(execFile);
 const adapterPath = path.resolve(process.cwd(), "src/lib/liepin-readonly.cjs");
 
+function isLiepinJobUrl(value: string | undefined) {
+  return Boolean(value && /^https?:\/\/(?:[^/]+\.)?liepin\.com\/(?:job|a)\//i.test(value));
+}
+
 export async function POST(request: Request) {
   const body = await request.json().catch(() => null) as { url?: string } | null;
   const url = body?.url?.trim();
@@ -20,7 +24,12 @@ export async function POST(request: Request) {
     const result = JSON.parse(stdout) as { title?: string; description?: string; url?: string; code?: string; recovery_action?: string };
     if (result.code || !result.description) return Response.json({ error: result.recovery_action || "无法读取职位详情，请复制或上传 JD。", code: result.code || "DETAIL_EMPTY" }, { status: 422 });
     await closePortalBrowser();
-    return Response.json({ title: result.title ?? "", description: result.description, sourceUrl: result.url ?? url, cookiesRead: false });
+    return Response.json({
+      title: result.title ?? "",
+      description: result.description,
+      sourceUrl: isLiepinJobUrl(result.url) ? result.url : url,
+      cookiesRead: false,
+    });
   } catch (error) {
     const failure = error as { stdout?: string; message?: string; killed?: boolean };
     let result: { code?: string; recovery_action?: string } = {};

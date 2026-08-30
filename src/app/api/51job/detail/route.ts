@@ -1,7 +1,7 @@
 import { execFile } from "child_process";
 import path from "path";
 import { promisify } from "util";
-import { closePortalBrowser, ensurePortalBrowser } from "@/lib/portal-browser";
+import { ensurePortalBrowser } from "@/lib/portal-browser";
 
 export const runtime = "nodejs";
 
@@ -18,7 +18,6 @@ export async function POST(request: Request) {
     const { stdout } = await execFileAsync(process.execPath, [adapterPath, "detail", url], { timeout: 50_000, maxBuffer: 2 * 1024 * 1024 });
     const result = JSON.parse(stdout) as { title?: string; description?: string; url?: string; code?: string; recovery_action?: string };
     if (result.code || !result.description) return Response.json({ error: result.recovery_action || "无法读取职位详情，请改为复制或上传 JD。", code: result.code || "DETAIL_EMPTY" }, { status: 422 });
-    await closePortalBrowser();
     return Response.json({ title: result.title ?? "", description: result.description, url: result.url ?? url, cookiesRead: false });
   } catch {
     return Response.json({ error: "无法读取职位详情。请在官方页面确认后复制或上传 JD。", code: "DETAIL_FAILED" }, { status: 502 });

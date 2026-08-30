@@ -61,6 +61,16 @@ function recoveryFor(code) {
 function requiresManualAction(text) { return /滑动验证|请按住滑块|安全验证|访问验证|访问过于频繁|请进行验证/.test(text); }
 function hasJobContent(text) { return /职位|招聘|岗位|工作职责|职位描述|任职要求/.test(text); }
 
+async function readJobDescription(page) {
+  const selectors = [".bmsg.job_msg.inbox", ".job_msg", ".job-intro", ".job-detail", "[class*='job-detail']", "[class*='job_msg']"];
+  for (const selector of selectors) {
+    const texts = await page.locator(selector).allTextContents().catch(() => []);
+    const description = texts.map(compact).find((text) => text.length >= 80 && hasJobContent(text));
+    if (description) return description;
+  }
+  return "";
+}
+
 async function connect() {
   const browser = await chromium.connectOverCDP(CDP_URL);
   const context = browser.contexts()[0];
@@ -109,15 +119,16 @@ async function search(flags) {
   const query = String(flags.q || flags.query || flags._[0] || "").trim();
   const cityCode = String(flags["city-code"] || flags.cityCode || "030200").replace(/\D/g, "").slice(0, 8) || "000000";
   const limit = Math.min(Math.max(Number(flags.limit) || 10, 1), 20);
+  const pageNumber = Math.max(Number(flags.page) || 1, 1);
   if (!query) throw Object.assign(new Error("Search requires -q <keywords>"), { code: "INVALID_QUERY" });
   let page;
   let ownsPage = false;
   try {
     const { context } = await connect();
-    page = context.pages().find((candidate) => is51jobUrl(candidate.url()));
-    if (!page) { page = await context.newPage(); ownsPage = true; }
+    page = await context.newPage();
+    ownsPage = true;
     const searchResponse = page.waitForResponse((response) => /\/api\/job\/search-pc(?:\?|$)/.test(response.url()), { timeout: 15_000 }).catch(() => null);
-    const url = `https://we.51job.com/pc/search?keyword=${encodeURIComponent(query)}&jobArea=${encodeURIComponent(cityCode)}&searchType=2&sortType=0&pageNum=1`;
+    const url = `https://we.51job.com/pc/search?keyword=${encodeURIComponent(query)}&jobArea=${encodeURIComponent(cityCode)}&searchType=2&sortType=0&pageNum=${pageNumber}`;
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {});
     const response = await searchResponse;
     let payload = null;
@@ -130,9 +141,10 @@ async function search(flags) {
     await page.waitForTimeout(1000);
     const visibleText = compact(await page.locator("body").innerText().catch(() => ""));
     if (requiresManualAction(visibleText)) throw Object.assign(new Error("51job requires manual verification"), { code: "RISK_CONTROL", recoveryAction: recoveryFor("RISK_CONTROL") });
-    if (payload) {
+    if (payload && pageNumber === 1) {
       const items = payload.resultbody.job.items.map(normalizeItem).filter((job) => job.title && job.url).slice(0, limit);
-      return { results: items, meta: { count: items.length, total: payload.resultbody.job.totalCount || 0, page_url: page.url(), source: "network-response", auth: true, cookies_read: false } };
+      const total = payload.resultbody.job.totalCount || 0;
+      return { results: items, meta: { count: items.length, total, page: pageNumber, hasNext: total > 0 ? pageNumber * limit < total : items.length === limit, page_url: page.url(), source: "network-response", auth: true, cookies_read: false } };
     }
     const rawJobs = await page.locator('a[href*="51job.com"]').evaluateAll((anchors) => anchors.map((anchor) => {
       const href = anchor.href;
@@ -154,7 +166,7 @@ async function search(flags) {
       const code = hasJobContent(visibleText) ? "JOB_LIST_UNAVAILABLE" : "AUTH_REQUIRED";
       throw Object.assign(new Error("51job job list unavailable"), { code, recoveryAction: recoveryFor(code) });
     }
-    return { results, meta: { count: results.length, total: null, page_url: page.url(), source: "visible-page", auth: true, cookies_read: false } };
+    return { results, meta: { count: results.length, total: null, page: pageNumber, hasNext: results.length === limit, page_url: page.url(), source: "visible-page", auth: true, cookies_read: false } };
   } finally {
     if (page && ownsPage) await page.close().catch(() => {});
   }
@@ -174,10 +186,12 @@ async function detail(flags) {
     const body = await page.locator("body").innerText().catch(() => "");
     const visibleText = compact(body);
     if (requiresManualAction(visibleText)) throw Object.assign(new Error("51job requires manual verification"), { code: "RISK_CONTROL", recoveryAction: recoveryFor("RISK_CONTROL") });
+    const description = await readJobDescription(page);
     const headings = await page.locator("h1").allTextContents().catch(() => []);
     const title = headings.map(compact).find((value) => value && !/APP/i.test(value)) || compact(await page.title().catch(() => "")).replace(/[-_|].*$/, "").trim();
     if (!hasJobContent(visibleText)) throw Object.assign(new Error("51job job detail unavailable"), { code: "DETAIL_UNAVAILABLE", recoveryAction: "未能从当前页面读取完整 JD。请在官方职位页复制 JD，或上传 Word/PDF/图片后继续分析。" });
-    return { id: (url.match(/\d{6,}/) || [url])[0], url, title, description: visibleText.slice(0, 12000), portal: "51job", source_site: "51job", availability: "unknown", cookies_read: false };
+    const extractedDescription = description || visibleText.slice(0, 12000);
+    return { id: (url.match(/\d{6,}/) || [url])[0], url, title, description: extractedDescription, portal: "51job", source_site: "51job", availability: "unknown", cookies_read: false };
   } finally {
     if (page && ownsPage) await page.close().catch(() => {});
   }

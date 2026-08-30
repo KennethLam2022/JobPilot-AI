@@ -32,6 +32,8 @@ export function generateInterviewPackage(job: JobWorkspace, profile: CandidatePr
     id: `model_safe_${index + 1}`,
     evidenceHint: projectEvidence || "待补充：请提供一项已确认、可核验的真实经历或项目证据；不要补写数字、客户、证书或结果。",
     riskHint: "仅使用已确认的个人事实。未确认的数字、项目成果、团队规模、客户、证书和生产经历必须标为待补充。",
+    suggestedAnswer: item.suggestedAnswer?.trim() || undefined,
+    suggestedAnswerSource: item.suggestedAnswer?.trim() ? "model" as const : undefined,
   }));
   const questions: InterviewPackage["questions"] = safeModelQuestions?.length ? safeModelQuestions : [
     { id: "hr-transition", category: "HR", question: `为什么想转向 ${title}？`, framework: "先讲转型动机，再讲已有相邻经验，最后说明你希望在该岗位解决的业务问题。", evidenceHint: profileEvidence || "待补充：转型动机、相邻经验或个人学习项目边界。", riskHint: "不要把学习经历表述成尚未发生的正式工作经验。" },
@@ -55,7 +57,10 @@ export function generateInterviewPackage(job: JobWorkspace, profile: CandidatePr
       riskHint: "不要把面试官反馈过度解读为录用承诺；不确定的信息应明确标注为待确认。",
     });
   }
-  const normalizedQuestions = questions.map((item) => ({ ...item, kind: item.kind ?? (item.id.startsWith("specialty") ? "surprise" as const : "high_frequency" as const) }));
+  const normalizedQuestions = questions.map((item) => ({
+    ...item,
+    kind: item.kind ?? (item.id.startsWith("specialty") ? "surprise" as const : "high_frequency" as const),
+  }));
   const gaps = getInterviewPreflight(job, profile).filter((item) => item.state !== "pass").map((item) => `${item.label}：${item.detail}`);
   const now = new Date().toISOString();
   return { id: `interview_${Date.now()}`, jobId: job.id, version, createdAt: now, updatedAt: now, basis: latestFeedback ? "feedback" : version > 1 ? "refresh" : "initial", questions: normalizedQuestions, gaps };

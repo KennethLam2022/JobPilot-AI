@@ -1,4 +1,4 @@
-import { CandidateProfile, JobWorkspace, MaterialPackage } from "./domain";
+import { CandidateProfile, JobWorkspace, MaterialPackage, matchScoreThresholds } from "./domain";
 import { selectEvidenceForJob } from "./evidence-selection";
 import { confirmedProfileContext, confirmedProfileText } from "./profile-context";
 
@@ -41,7 +41,7 @@ export function generateCvOutline(job: JobWorkspace, profile: CandidateProfile, 
   const reusableEvidence = confirmedEvidence(profile, job);
   const scoreSummary = job.score === undefined
     ? "请先完成初筛分析"
-    : `${job.score} 分，${job.score >= 70 ? "优先突出匹配优势" : "如实说明相邻经验与转型准备"}`;
+    : `${job.score} 分，${job.score >= matchScoreThresholds.high ? "优先突出匹配优势" : "如实说明相邻经验与转型准备"}`;
   const fallbackSections = [
     { heading: "个人信息与目标", points: [profile.name || "请补充姓名", profile.contact.email || profile.contact.phone || "请补充联系方式", "目标职位：" + job.title, "匹配结论：" + scoreSummary] },
     { heading: "职业摘要", points: splitEvidence([confirmed.basic.targetRoles, confirmed.narrative.strengths, confirmed.narrative.transitionMotivation].filter(Boolean).join("\n")) },
@@ -51,16 +51,18 @@ export function generateCvOutline(job: JobWorkspace, profile: CandidateProfile, 
     { heading: "教育、证书与作品", points: [...splitEvidence(confirmed.narrative.education), ...confirmed.educations.map((item) => `${item.institution} · ${item.degree} · ${item.major}`), ...confirmed.certifications.map((item) => item.name), ...profile.portfolios.filter((item) => item.status === "confirmed").map((item) => `${item.name} ${item.url}`)].slice(0, 8) },
     { heading: "针对 JD 的补充说明", points: job.gaps.length ? job.gaps.map((gap) => "需在面试或沟通中如实说明：" + gap) : ["当前未识别出明显资料缺口，仍需核对每项硬性要求。"] },
   ].filter((section) => section.points.length > 0);
-  const sections = fallbackSections;
+  const sections = optimized?.sections?.length ? optimized.sections : fallbackSections;
   const warnings = [
     "这是定向证据提纲，不会修改或覆盖原简历。",
     "请删除无法证明的表述，并补充可核验的项目结果。",
     "最终投递版本必须由用户本人确认。",
     verifiedMaterialWarning,
-    ...(optimized?.sections?.length ? ["模型建议仅用于检查表达方向；不会进入可导出正文。"] : []),
+    ...(optimized?.sections?.length ? ["模型已结合当前 JD 生成定向版本；导出前仍需逐条核对事实、日期、职责和成果。"] : []),
     ...(optimized?.warnings ?? []),
   ].filter((item, index, values) => item.trim() && values.indexOf(item) === index).slice(0, 6);
-  const optimizationNotes = sections.slice(0, 4).map((section) => ({ before: "原简历对应内容需人工核对", after: section.points[0] ?? "", reason: `围绕岗位“${job.title}”突出该部分信息`, evidence: reusableEvidence[0] ?? "待补充已确认证据" })).filter((item) => item.after);
+  const optimizationNotes = optimized?.optimizationNotes?.length
+    ? optimized.optimizationNotes
+    : sections.slice(0, 4).map((section) => ({ before: "原简历对应内容需人工核对", after: section.points[0] ?? "", reason: `围绕岗位“${job.title}”突出该部分信息`, evidence: reusableEvidence[0] ?? "待补充已确认证据" })).filter((item) => item.after);
 
   return {
     id: `material_${Date.now()}`,
@@ -68,7 +70,7 @@ export function generateCvOutline(job: JobWorkspace, profile: CandidateProfile, 
     version,
     createdAt: new Date().toISOString(),
     type: "cv_outline",
-    title: job.title + " 定向 CV 证据提纲",
+    title: job.title + " 岗位级 CV 草稿",
     sections,
     warnings,
     optimizationNotes,
@@ -110,10 +112,10 @@ export function generateCommunicationDraft(job: JobWorkspace, profile: Candidate
   };
 }
 
-export function generateCoverLetter(job: JobWorkspace, profile: CandidateProfile, version: number): MaterialPackage {
+export function generateCoverLetter(job: JobWorkspace, profile: CandidateProfile, version: number, optimized?: MaterialContent): MaterialPackage {
   const confirmed = confirmedProfileContext(profile);
   const evidence = confirmedEvidence(profile, job).slice(0, 3);
-  return { id: `cover_${Date.now()}`, jobId: job.id, version, createdAt: new Date().toISOString(), type: "cover_letter", title: `${job.title} 求职信草稿`, sections: [
+  const fallbackSections = [
     { heading: "求职信", points: [
       `您好，我关注到贵公司的${job.title}岗位，希望基于真实经历参与后续沟通。`,
       confirmed.basic.targetRoles ? `我的求职方向为：${confirmed.basic.targetRoles}。` : "我正在聚焦与该岗位相邻的真实经验和能力。",
@@ -122,7 +124,25 @@ export function generateCoverLetter(job: JobWorkspace, profile: CandidateProfile
       "感谢阅读。如有机会，我愿意结合可核验的项目证据进一步说明。",
     ] },
     { heading: "发送前核对", points: ["删除无法证实的表述。", "根据实际公司、联系人和岗位职责调整语气。", "由用户本人复制、修改并发送；系统不会代发。"] },
-  ], warnings: ["本草稿只引用已确认事实或明确标注的缺口。", "不要把 JD 要求写成已有经验。"], ...materialBasis(job, profile, version) };
+  ];
+  const sections = optimized?.sections?.length ? optimized.sections : fallbackSections;
+  return {
+    id: `cover_${Date.now()}`,
+    jobId: job.id,
+    version,
+    createdAt: new Date().toISOString(),
+    type: "cover_letter",
+    title: `${job.title} 求职信草稿`,
+    sections,
+    warnings: [
+      "本草稿只引用已确认事实或明确标注的缺口。",
+      "不要把 JD 要求写成已有经验。",
+      ...(optimized?.sections?.length ? ["模型已结合当前 JD 生成定向版本；发送前仍需逐句核对事实和语气。"] : []),
+      ...(optimized?.warnings ?? []),
+    ],
+    optimizationNotes: optimized?.optimizationNotes ?? [],
+    ...materialBasis(job, profile, version),
+  };
 }
 
 export function generateApplicationFields(job: JobWorkspace, profile: CandidateProfile, version: number): MaterialPackage {

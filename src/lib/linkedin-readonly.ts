@@ -60,8 +60,8 @@ function descriptionBlock(html: string) {
   return clean(html.slice(afterOpen, cursor - 6).replace(/<\s*br\s*\/?>/gi, "\n").replace(/<\/(p|li|div|h\d)>/gi, "\n"));
 }
 
-export async function searchLinkedIn(input: { query?: string; location: string; jobage?: number; remote?: string; limit: number; proxy: string }) {
-  const params = new URLSearchParams({ location: input.location, start: "0" });
+export async function searchLinkedIn(input: { query?: string; location: string; jobage?: number; remote?: string; page: number; limit: number; proxy: string }) {
+  const params = new URLSearchParams({ location: input.location, start: String((input.page - 1) * input.limit) });
   if (input.query) params.set("keywords", input.query);
   if (input.jobage && input.jobage > 0) params.set("f_TPR", `r${Math.min(input.jobage, 30) * 86400}`);
   const workType = workplaceFlag(input.remote);
@@ -75,7 +75,7 @@ export async function searchLinkedIn(input: { query?: string; location: string; 
     const url = decode(chunk.match(/class="base-card__full-link[^"]*"[^>]*href="([^"]+)"/i)?.[1] || "").split("?")[0] || `https://www.linkedin.com/jobs/view/${id}`;
     return { id, title, company, location, url, portal: "linkedin" };
   }).filter((job) => job.id && job.title).slice(0, input.limit);
-  return { results, meta: { count: results.length, source: "linkedin-public-readonly" } };
+  return { results, meta: { count: results.length, page: input.page, hasNext: results.length === input.limit, source: "linkedin-public-readonly" } };
 }
 
 export async function detailLinkedIn(input: { id: string; proxy: string }) {
